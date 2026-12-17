@@ -1,15 +1,64 @@
 """Shared lifecycle, cache policy, and throughput counters."""
 
+import math
+import os
 import resource
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from time import perf_counter
 
 from . import arch
+from .bundle import LOW_VRAM_PRESETS, available_presets
+from .disk_stores import HostExpertLRU
+
+ROUTER_MODES = {
+    "stock": None,
+    "balanced": 0.42,
+    "fast": 0.60,
+    "base-only": math.inf,
+}
+
+
+def _default_cpu_cache_mb(preset_mb: int) -> int:
+    """Clamp automatic Tier-2 host cache defaults to 55% of total physical RAM on Linux."""
+    if not preset_mb:
+        return 0
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    total_mb = int(line.split()[1]) // 1024
+                    return min(preset_mb, max(512, int(total_mb * 0.55)))
+    except OSError:
+        pass
+    return preset_mb
 
 
 def settings(manifest, preset, cache_mb, expand_threshold):
-    mb, threshold = manifest["presets"][preset]
+    capacity, threshold, _, _, _ = streaming_settings(
+        manifest, preset, cache_mb, expand_threshold
+    )
+    return capacity, threshold
+
+
+def streaming_settings(
+    manifest,
+    preset,
+    cache_mb,
+    expand_threshold,
+    *,
+    router_mode=None,
+    base_cache_mb=None,
+    cpu_cache_mb=None,
+    stream_base=None,
+):
+    if router_mode not in (None, *ROUTER_MODES):
+        raise ValueError(
+            f"Unknown router_mode {router_mode}. Choose from {', '.join(ROUTER_MODES)}"
+        )
+    choices = available_presets(manifest)
+    mb, threshold = choices[preset]
+    low = LOW_VRAM_PRESETS.get(preset, {})
     if cache_mb is not None:
         mb = cache_mb
     capacity = (
@@ -17,7 +66,24 @@ def settings(manifest, preset, cache_mb, expand_threshold):
     )
     if expand_threshold is None:
         expand_threshold = manifest.get("expand_thresholds") or threshold
-    return capacity, expand_threshold
+        if router_mode and ROUTER_MODES[router_mode] is not None:
+            floor = ROUTER_MODES[router_mode]
+            if math.isinf(floor):
+                expand_threshold = math.inf
+            elif isinstance(expand_threshold, list):
+                expand_threshold = [max(float(t), floor) for t in expand_threshold]
+            else:
+                expand_threshold = max(float(expand_threshold), floor)
+    if stream_base is None:
+        stream_base = bool(low.get("stream_base", False)) or (
+            base_cache_mb is not None
+        )
+    if base_cache_mb is None:
+        base_cache_mb = low.get("base_cache_mb", 512 if stream_base else 0)
+    base_capacity = int((base_cache_mb or 0) * 1_000_000)
+    if cpu_cache_mb is None:
+        cpu_cache_mb = _default_cpu_cache_mb(int(low.get("cpu_cache_mb", 0)))
+    return capacity, expand_threshold, bool(stream_base), base_capacity, int(cpu_cache_mb)
 
 
 class BundleExpertBank(arch.ExpertBank):
@@ -26,7 +92,19 @@ class BundleExpertBank(arch.ExpertBank):
     decode_state = None
 
     def __init__(
-        self, root, m, devices, tables, capacity, threshold, host_ram_cache, resident
+        self,
+        root,
+        m,
+        devices,
+        tables,
+        capacity,
+        threshold,
+        host_ram_cache,
+        resident,
+        *,
+        stream_base=False,
+        base_capacity=0,
+        cpu_cache_mb=0,
     ):
         self.devices, self.tables = devices, tables
         self.reproducible = True
@@ -45,9 +123,33 @@ class BundleExpertBank(arch.ExpertBank):
         if self.thresholds is not None:
             self.threshold = self.thresholds[0]
         self.routed = self.expanded = 0
-        self.lru = self.cache_type(
-            capacity, host_ram_cache=host_ram_cache, upload=self.upload
+        self.host_cache = (
+            HostExpertLRU(int(cpu_cache_mb * 1_000_000))
+            if cpu_cache_mb and cpu_cache_mb > 0 and not resident
+            else None
         )
+        if self.host_cache is not None:
+            host_ram_cache = False
+        self.lru = self.cache_type(
+            capacity,
+            host_ram_cache=host_ram_cache,
+            host_cache=self.host_cache,
+            tag="res" if self.threshold is not None else "single",
+            upload=self.upload,
+        )
+        self.base_lru = (
+            self.cache_type(
+                base_capacity,
+                host_ram_cache=False,
+                host_cache=self.host_cache,
+                tag="base",
+                upload=self.upload,
+            )
+            if stream_base and self.threshold is not None and not resident
+            else None
+        )
+        self.stream_base = self.base_lru is not None
+        self.missing_residuals = False
         self.slabs = {}
         self.mxfp4 = {}
         # Stream the host residuals in layer order while the device loads its
@@ -61,8 +163,14 @@ class BundleExpertBank(arch.ExpertBank):
                     ("base", "res") if self.threshold is not None else ("single",)
                 ):
                     info = layer[part]
-                    args = i, root / info["path"], info["stride"], c.n_routed_experts
-                    if not resident and part == "res" and host_ram_cache:
+                    file_path = root / info["path"]
+                    if part == "res" and not file_path.exists():
+                        self.missing_residuals = True
+                        continue
+                    args = i, file_path, info["stride"], c.n_routed_experts
+                    if part == "base" and self.base_lru is not None:
+                        self.base_lru.register(*args)
+                    elif not resident and part == "res" and host_ram_cache:
                         pending.append(loader.submit(self.lru.register, *args))
                     elif not resident and (part == "res" or m["tier"] == "pure_lru"):
                         self.lru.register(*args)
@@ -70,9 +178,17 @@ class BundleExpertBank(arch.ExpertBank):
                         self.slabs[i, part] = self.load_slab(*args)
             for job in pending:
                 job.result()
+        if self.missing_residuals:
+            self.thresholds = None
+            self.threshold = math.inf
 
     def _fetch(self, i, e, part):
-        raw = self.slabs[i, part][e] if (i, part) in self.slabs else self.lru.get(i, e)
+        if (i, part) in self.slabs:
+            raw = self.slabs[i, part][e]
+        elif part == "base" and self.base_lru is not None:
+            raw = self.base_lru.get(i, e)
+        else:
+            raw = self.lru.get(i, e)
         live = self.live_scales.get((i, part))
         if live:
             return self.decode(
@@ -87,7 +203,7 @@ class BundleExpertBank(arch.ExpertBank):
         if self.threshold is None:
             return self._fetch(i, e, "single")
         base = self._fetch(i, e, "base")
-        if not expand:
+        if not expand or i not in self.lru.sources and (i, "res") not in self.slabs:
             return base
         res = self._fetch(i, e, "res")
         return tuple(a + b for a, b in zip(base, res))
@@ -143,7 +259,14 @@ class BundleRuntime:
     def close(self):
         if hasattr(self, "_release_decode"):
             self._release_decode(discard=True)
+        if hasattr(self, "_spine_offloader") and self._spine_offloader is not None:
+            self._spine_offloader.close()
+            self._spine_offloader = None
         self.expert_bank.lru.close()
+        if getattr(self.expert_bank, "base_lru", None) is not None:
+            self.expert_bank.base_lru.close()
+        if getattr(self.expert_bank, "host_cache", None) is not None:
+            self.expert_bank.host_cache.clear()
         if getattr(self, "dense_cache", None) is not None:
             self.dense_cache.clear()
         self.expert_bank.slabs.clear()
@@ -202,25 +325,40 @@ class BundleRuntime:
 
     def telemetry(self):
         bank, lru = self.expert_bank, self.lru
-        n = max(lru.tokens, 1)
+        base_lru = getattr(bank, "base_lru", None)
+        host_cache = getattr(bank, "host_cache", None)
+        n = max(lru.tokens, getattr(base_lru, "tokens", 0), 1)
         expanded = bank.expanded + sum(
             int(count) for count in getattr(bank, "pending_expansions", {}).values()
         )
-        return {
+        cold_bytes = lru.cold_bytes + (base_lru.cold_bytes if base_lru else 0)
+        ssd_bytes = lru.ssd_bytes + (base_lru.ssd_bytes if base_lru else 0)
+        out = {
             "prefill_tok_s": getattr(self, "_prefill", 0.0),
             "decode_tok_s": getattr(self, "_decode", 0)
             / max(1.0e-12, getattr(self, "_duration", 0)),
             "peak_host_ram_gb": peak_host_bytes() / 1.0e9,
-            "cold_io_mb_per_tok": lru.cold_bytes_per_token / 1.0e6,
-            "cold_ssd_mb_per_tok": lru.ssd_bytes / n / 1.0e6,
+            "cold_io_mb_per_tok": cold_bytes / n / 1.0e6,
+            "cold_ssd_mb_per_tok": ssd_bytes / n / 1.0e6,
             "lru_hit_rate": lru.hit_rate,
             "lru_hits": lru.hits,
             "lru_misses": lru.misses,
             "evictions": lru.evictions,
-            "cold_bytes": lru.cold_bytes,
+            "cold_bytes": cold_bytes,
+            "ssd_bytes": ssd_bytes,
             "expand_frac": expanded / max(bank.routed, 1),
             "engram_io_ms_per_tok": sum(
                 store.io_ms for store in self.engram_stores.values()
             )
             / n,
         }
+        if base_lru is not None:
+            out["base_lru_hit_rate"] = base_lru.hit_rate
+            out["base_lru_hits"] = base_lru.hits
+            out["base_lru_misses"] = base_lru.misses
+        if host_cache is not None:
+            total_hc = host_cache.hits + host_cache.misses
+            out["host_cache_hit_rate"] = host_cache.hits / max(1, total_hc)
+            out["host_cache_hits"] = host_cache.hits
+            out["host_cache_used_mb"] = host_cache.used_bytes / 1.0e6
+        return out

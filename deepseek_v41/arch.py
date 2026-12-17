@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from contextlib import nullcontext
 from dataclasses import dataclass, fields
 from pathlib import Path
 
@@ -365,7 +366,12 @@ class DeepSeekCore:
             else None
         )
         self.angles = {}
+        if not hasattr(self, "abliterator"):
+            self.abliterator = None
         self.reset_cache()
+
+    def spine_layer_context(self, layer_id):
+        return nullcontext()
 
     def reset_cache(self):
         self._verify_tail = None
@@ -804,6 +810,8 @@ class DeepSeekCore:
                 v = self._attention(prefix + ".attn", v, pos, i, shared, main_x)
             else:
                 v = self._moe(prefix + ".ffn", v, i, image_mask)
+            if getattr(self, "abliterator", None) is not None and i < c.n_layers:
+                v = self.abliterator.project_ops(o, v, i)
             x = o.cast(
                 post[..., None] * v[..., None, :]
                 + o.sum(comb[..., None] * x[..., None, :], 2),
@@ -903,27 +911,28 @@ class DeepSeekCore:
                         k: (v if isinstance(v, str) else o.move(v, dev))
                         for k, v in shared.items()
                     }
-            prefix = f"layers.{i}"
-            if i in c.engram_layer_ids:
-                idx = hashes[:, :, c.engram_layer_ids.index(i)]
-                x = self._engram(
-                    prefix + ".engram",
+            with self.spine_layer_context(i):
+                prefix = f"layers.{i}"
+                if i in c.engram_layer_ids:
+                    idx = hashes[:, :, c.engram_layer_ids.index(i)]
+                    x = self._engram(
+                        prefix + ".engram",
+                        x,
+                        idx,
+                        futures.get(i),
+                        None if text_mask is None else o.array(text_mask),
+                    )
+                if return_hidden and i in c.dspark_target_layer_ids:
+                    hidden.append(o.sum(x, 2) / c.hc_mult)
+                x, pre = self._block(
+                    prefix,
                     x,
-                    idx,
-                    futures.get(i),
-                    None if text_mask is None else o.array(text_mask),
+                    pre,
+                    start_pos,
+                    i,
+                    shared,
+                    None if image_mask is None else o.array(image_mask),
                 )
-            if return_hidden and i in c.dspark_target_layer_ids:
-                hidden.append(o.sum(x, 2) / c.hc_mult)
-            x, pre = self._block(
-                prefix,
-                x,
-                pre,
-                start_pos,
-                i,
-                shared,
-                None if image_mask is None else o.array(image_mask),
-            )
         h = self._norm("norm", self._collapse(x, pre))
         last = h if full_logits else h[:, -1]
         logits = self._linear(

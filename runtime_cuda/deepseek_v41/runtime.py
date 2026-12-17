@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 import torch
 from safetensors import safe_open
 
 from deepseek_v41 import runtime as shared
+from deepseek_v41.abliterate import resolve_abliterator
+from deepseek_v41.bundle import LOW_VRAM_PRESETS
 from deepseek_v41.bundle import companions as resolve_companions
 from deepseek_v41.bundle import open_stores, prepare
 from deepseek_v41.generation import stream_generate
@@ -132,20 +136,130 @@ def load_hf_mxfp4_slabs(directory, config, devices, select=is_backbone):
     return _load_hf(directory, select, devices, config)
 
 
-def _read_weights(path, devices):
+def _should_keep_on_cpu(name, spine_gpu_layers, offload_head, n_layers):
+    if name == "engram_token_map":
+        return True
+    if offload_head and name in ("head.codes", "head.scales", "head.weight"):
+        return True
+    if spine_gpu_layers is not None and name.startswith("layers."):
+        layer_id = int(name.split(".", 2)[1])
+        if 0 <= layer_id < n_layers and layer_id >= spine_gpu_layers:
+            return True
+    return False
+
+
+def _read_weights(
+    path, devices, *, spine_gpu_layers=None, offload_head=False, n_layers=40
+):
     with safe_open(str(path), framework="pt", device="cpu") as f:
         state = {}
         keys = f.keys()
         for key in keys:
             name = next(iter(arch.normalize_checkpoint({key: None})), None)
             if name is not None:
-                dev = (
-                    "cpu"
-                    if name == "engram_token_map"
-                    else arch.weight_device(name, devices)
+                on_cpu = _should_keep_on_cpu(
+                    name, spine_gpu_layers, offload_head, n_layers
                 )
-                state[name] = f.get_tensor(key).to(dev)
+                dev = "cpu" if on_cpu else arch.weight_device(name, devices)
+                t = f.get_tensor(key)
+                if on_cpu:
+                    t = t.clone()
+                    if (
+                        name != "engram_token_map"
+                        and torch.cuda.is_available()
+                        and any(torch.device(d).type == "cuda" for d in devices)
+                        and t.nbytes >= 65536
+                    ):
+                        try:
+                            t = t.pin_memory()
+                        except RuntimeError:
+                            pass
+                    state[name] = t
+                else:
+                    state[name] = t.to(dev)
         return state
+
+
+class _SpineOffloader:
+    """Async double-buffered CPU->GPU dense spine streamer for low-VRAM GPUs."""
+
+    def __init__(self, weights, devices, spine_gpu_layers, n_layers):
+        self.weights = weights
+        self.devices = devices
+        self.start_layer = (
+            n_layers
+            if spine_gpu_layers is None
+            else max(0, min(int(spine_gpu_layers), n_layers))
+        )
+        self.n_layers = n_layers
+        self.cpu_layers = {}
+        for key in list(weights):
+            if key.startswith("layers."):
+                layer_id = int(key.split(".", 2)[1])
+                if self.start_layer <= layer_id < n_layers:
+                    t = weights[key]
+                    if t.device.type != "cpu":
+                        t = t.cpu()
+                    if (
+                        torch.cuda.is_available()
+                        and not t.is_pinned()
+                        and t.nbytes >= 65536
+                    ):
+                        try:
+                            t = t.pin_memory()
+                        except RuntimeError:
+                            pass
+                    weights[key] = t
+                    self.cpu_layers.setdefault(layer_id, {})[key] = t
+        dev = devices[-1]
+        self.enabled = bool(self.cpu_layers) and dev.type == "cuda"
+        self.copy_stream = torch.cuda.Stream(device=dev) if self.enabled else None
+        self._staged = {}
+
+    def _prefetch(self, layer_id):
+        if (
+            not self.enabled
+            or layer_id not in self.cpu_layers
+            or layer_id in self._staged
+        ):
+            return
+        dev = self.devices[layer_id]
+        event = torch.cuda.Event()
+        staged = {}
+        with torch.cuda.stream(self.copy_stream):
+            for k, cpu_t in self.cpu_layers[layer_id].items():
+                staged[k] = cpu_t.to(dev, non_blocking=cpu_t.is_pinned())
+            event.record(self.copy_stream)
+        self._staged[layer_id] = (staged, event)
+
+    @contextmanager
+    def layer(self, layer_id):
+        if not self.enabled or layer_id not in self.cpu_layers:
+            yield
+            return
+        if layer_id not in self._staged:
+            self._prefetch(layer_id)
+        staged, ready_event = self._staged.pop(layer_id)
+        dev = self.devices[layer_id]
+        compute_stream = torch.cuda.current_stream(dev)
+        compute_stream.wait_event(ready_event)
+        for k, gpu_t in staged.items():
+            gpu_t.record_stream(compute_stream)
+            self.weights[k] = gpu_t
+        if layer_id + 1 in self.cpu_layers:
+            self._prefetch(layer_id + 1)
+        try:
+            yield
+        finally:
+            for k, cpu_t in self.cpu_layers[layer_id].items():
+                self.weights[k] = cpu_t
+            staged.clear()
+
+    def close(self):
+        if self.copy_stream is not None:
+            self.copy_stream.synchronize()
+        self._staged.clear()
+        self.cpu_layers.clear()
 
 
 class BundleExpertBank(shared.BundleExpertBank):
@@ -203,6 +317,15 @@ class BundleExpertBank(shared.BundleExpertBank):
         for m, n, size, scales in codes.expert_layout(c.dim, c.moe_inter_dim, rate):
             projections.append((m, n, offset, offset + size))
             offset += size + scales
+        if (
+            part == "res"
+            and key not in self.slabs
+            and (
+                i not in self.lru.sources
+                or (self.threshold is not None and math.isinf(self.threshold))
+            )
+        ):
+            return None
         slab = self.slabs.get(key)
         records = ()
         if slab is not None:
@@ -224,8 +347,17 @@ class BundleExpertBank(shared.BundleExpertBank):
             # Only a disk-backed bank needs a host decision. Transfer one compact
             # list, fetch each distinct record once, and retain references until
             # all three kernels have been enqueued, even across LRU evictions.
-            wanted = ids if flags is None else ids.masked_fill(~flags, -1)
-            addresses, records = self.lru.get_many(i, wanted)
+            cache = (
+                self.base_lru
+                if (part == "base" and getattr(self, "base_lru", None) is not None)
+                else self.lru
+            )
+            wanted = (
+                ids
+                if (flags is None or part == "base")
+                else ids.masked_fill(~flags, -1)
+            )
+            addresses, records = cache.get_many(i, wanted)
             if not records:
                 return None
         bank = fast.PackedBank(
@@ -254,23 +386,25 @@ class BundleExpertBank(shared.BundleExpertBank):
                 x, *w1, *w3, *w2, ids, weights, c.swiglu_limit
             )
         if flags is None:
-            base, res = self._packed_bank(i, "single", ids), None
+            base, res, res_flags = self._packed_bank(i, "single", ids), None, None
         else:
             base = self._packed_bank(i, "base", ids)
             res = self._packed_bank(i, "res", ids, flags)
-            if self.decode_state is None:
-                count = flags.sum()
-                self.pending_expansions[x.device] = (
-                    self.pending_expansions.get(x.device, 0) + count
-                )
-            elif not self.decode_state.streaming:
-                self.decode_state.hit_count.add_(flags.sum())
+            res_flags = flags if res is not None else None
+            if res is not None:
+                if self.decode_state is None:
+                    count = flags.sum()
+                    self.pending_expansions[x.device] = (
+                        self.pending_expansions.get(x.device, 0) + count
+                    )
+                elif not self.decode_state.streaming:
+                    self.decode_state.hit_count.add_(flags.sum())
         routed = (
             fast.triton_rtr_moe_decode
             if self.decode_state is not None
             else fast.triton_rtr_moe_forward
         )
-        return routed(x, base, res, ids, weights, flags, self.config.swiglu_limit)
+        return routed(x, base, res, ids, weights, res_flags, self.config.swiglu_limit)
 
     def get(self, layer_id, expert_id, expand=False):
         i, e = layer_id, expert_id
@@ -369,9 +503,23 @@ class _DraftExperts:
 
 
 class CUDARuntime(shared.BundleRuntime, arch.DeepSeekV41Model):
-    _read_weights = staticmethod(_read_weights)
     _decode_engine = None
+    _spine_offloader = None
     cuda_graph = False
+
+    def _read_weights(self, path, devices):
+        return _read_weights(
+            path,
+            devices,
+            spine_gpu_layers=getattr(self, "spine_gpu_layers", None),
+            offload_head=getattr(self, "offload_head", False),
+            n_layers=getattr(self, "_init_n_layers", 40),
+        )
+
+    def spine_layer_context(self, layer_id):
+        if self._spine_offloader is not None and self._spine_offloader.enabled:
+            return self._spine_offloader.layer(layer_id)
+        return nullcontext()
 
     def __init__(
         self,
@@ -381,6 +529,16 @@ class CUDARuntime(shared.BundleRuntime, arch.DeepSeekV41Model):
         dtype=torch.bfloat16,
         preset=None,
         cache_mb=None,
+        base_cache_mb=None,
+        cpu_cache_mb=None,
+        stream_base=None,
+        router_mode=None,
+        spine_gpu_layers=None,
+        offload_head=None,
+        max_context=None,
+        abliterate=None,
+        abliterate_scale=None,
+        abliterate_norm_preserve=None,
         expand_threshold=None,
         host_ram_cache=None,
         resident=False,
@@ -401,7 +559,7 @@ class CUDARuntime(shared.BundleRuntime, arch.DeepSeekV41Model):
         cuda_graph=True,
     ):
         root = Path(directory)
-        m = codes.read_manifest(root)
+        m = codes.read_manifest(root, allow_missing_residuals=True)
         c = arch.DeepSeekV41Config(**m["config"])
         paths, preset, host_ram_cache = prepare(
             root,
@@ -415,6 +573,28 @@ class CUDARuntime(shared.BundleRuntime, arch.DeepSeekV41Model):
             dspark_variant=dspark_variant,
             vision_dir=vision_dir,
         )
+        low = LOW_VRAM_PRESETS.get(preset, {})
+        if spine_gpu_layers is None:
+            spine_gpu_layers = low.get("spine_gpu_layers")
+        if offload_head is None:
+            offload_head = bool(low.get("offload_head", False))
+        if max_context is None and "max_seq_len" in low:
+            max_context = low["max_seq_len"]
+        if max_context is not None:
+            c.max_seq_len = min(c.max_seq_len, int(max_context))
+        if "max_batch_size" in low:
+            c.max_batch_size = min(c.max_batch_size, int(low["max_batch_size"]))
+        self.spine_gpu_layers = spine_gpu_layers
+        self.offload_head = bool(offload_head)
+        self.router_mode = router_mode
+        self.abliterator = resolve_abliterator(
+            root,
+            m,
+            abliterate,
+            scale=abliterate_scale,
+            norm_preserve=abliterate_norm_preserve,
+        )
+        self._init_n_layers = c.n_layers
         load_dspark = (
             load_dspark or paths.dspark_dir is not None or dspark_path is not None
         )
@@ -429,7 +609,18 @@ class CUDARuntime(shared.BundleRuntime, arch.DeepSeekV41Model):
                 dspark_manifest=str(path.parent / "manifest.json"),
             )
             m["companion_bytes"][str(path)] = path.stat().st_size
-        capacity, threshold = shared.settings(m, preset, cache_mb, expand_threshold)
+        capacity, threshold, use_stream_base, base_capacity, resolved_cpu_mb = (
+            shared.streaming_settings(
+                m,
+                preset,
+                cache_mb,
+                expand_threshold,
+                router_mode=router_mode,
+                base_cache_mb=base_cache_mb,
+                cpu_cache_mb=cpu_cache_mb,
+                stream_base=stream_base,
+            )
+        )
         total = sum(m["files"].values())
         if not resident and m["tier"] in ("pure_lru", "stacked_cond"):
             key = "res" if m["tier"] == "stacked_cond" else "single"
@@ -437,6 +628,13 @@ class CUDARuntime(shared.BundleRuntime, arch.DeepSeekV41Model):
                 m["files"][layer[key]["path"]] for layer in m["layers"] if key in layer
             )
             total -= max(0, streamed - capacity)
+            if use_stream_base and m["tier"] == "stacked_cond":
+                base_bytes = sum(
+                    m["files"][layer["base"]["path"]]
+                    for layer in m["layers"]
+                    if "base" in layer
+                )
+                total -= max(0, base_bytes - base_capacity)
         for link, enabled in (
             ("dspark_path", load_dspark),
             ("vision_path", load_vision),
@@ -453,7 +651,7 @@ class CUDARuntime(shared.BundleRuntime, arch.DeepSeekV41Model):
             and m["presets"][preset][0] is None
         ):
             resident = True
-        weights = _read_weights(root / m["spine"], devices)
+        weights = self._read_weights(root / m["spine"], devices)
         mxfp4 = {}
         if "hf_dir" in m:
             unchanged = {
@@ -505,7 +703,17 @@ class CUDARuntime(shared.BundleRuntime, arch.DeepSeekV41Model):
             if k.startswith("codebooks.")
         }
         bank = BundleExpertBank(
-            root, m, devices, tables, capacity, threshold, host_ram_cache, resident
+            root,
+            m,
+            devices,
+            tables,
+            capacity,
+            threshold,
+            host_ram_cache,
+            resident,
+            stream_base=use_stream_base,
+            base_capacity=base_capacity,
+            cpu_cache_mb=resolved_cpu_mb,
         )
         bank.mxfp4 = mxfp4
         embed, stores = open_stores(paths, m, c, disk_stores)
@@ -522,6 +730,20 @@ class CUDARuntime(shared.BundleRuntime, arch.DeepSeekV41Model):
             kv_dtype=kv_dtype,
             reproducible=reproducible,
         )
+        if self.offload_head:
+            for h_key in ("head.codes", "head.scales", "head.weight"):
+                if h_key in self.weights and self.weights[h_key].device.type != "cpu":
+                    t = self.weights[h_key].cpu()
+                    if torch.cuda.is_available() and t.nbytes >= 65536:
+                        try:
+                            t = t.pin_memory()
+                        except RuntimeError:
+                            pass
+                    self.weights[h_key] = t
+        if self.spine_gpu_layers is not None and self.spine_gpu_layers < c.n_layers:
+            self._spine_offloader = _SpineOffloader(
+                self.weights, self.devices, self.spine_gpu_layers, c.n_layers
+            )
         self.directory, self.manifest, self.dense = root, m, m["dense"]
         # QAD reuses immutable BF16 rows across steps and validation. Normal
         # inference releases them immediately to preserve the tier's budget.
@@ -736,6 +958,60 @@ class CUDARuntime(shared.BundleRuntime, arch.DeepSeekV41Model):
         )
 
     def _linear(self, name, x):
+        if name == "head" and x.is_cuda:
+            if (
+                self.ops.triton
+                and name in self.dense
+                and self.weights[name + ".codes"].device.type == "cpu"
+            ):
+                codes_cpu = self.weights[name + ".codes"]
+                scales_cpu = self.weights[name + ".scales"]
+                rate = self.dense[name]["rate"]
+                bank = self.expert_bank
+                table = bank.tables_on(x.device)[rate]
+                paley, sign_scale = bank.rotation(x.device, x.shape[-1], 0)
+                decode = self.expert_bank.decode_state is not None
+                chunk = 16384
+                parts = []
+                for start in range(0, len(codes_cpu), chunk):
+                    stop = min(start + chunk, len(codes_cpu))
+                    c_gpu = codes_cpu[start:stop].to(
+                        x.device, non_blocking=codes_cpu.is_pinned()
+                    )
+                    s_gpu = scales_cpu[start:stop].to(
+                        x.device, non_blocking=scales_cpu.is_pinned()
+                    )
+                    parts.append(
+                        fast.triton_dense_packed_linear(
+                            x,
+                            c_gpu,
+                            s_gpu,
+                            table,
+                            rate,
+                            paley,
+                            sign_scale,
+                            decode=decode,
+                        )
+                    )
+                return torch.cat(parts, dim=-1)
+            if (
+                name + ".weight" in self.weights
+                and self.weights[name + ".weight"].device.type == "cpu"
+            ):
+                w_cpu = self.weights[name + ".weight"]
+                fast_head = self.ops.fast_bf16 and w_cpu.dtype == torch.bfloat16
+                a = x.bfloat16() if fast_head else x.float()
+                chunk = 16384
+                parts = []
+                for start in range(0, len(w_cpu), chunk):
+                    w_gpu = w_cpu[start : start + chunk].to(
+                        x.device, non_blocking=w_cpu.is_pinned()
+                    )
+                    if w_gpu.dtype != a.dtype:
+                        w_gpu = w_gpu.to(a.dtype)
+                    parts.append(torch.nn.functional.linear(a, w_gpu))
+                y = torch.cat(parts, dim=-1)
+                return y.float() if fast_head else y.to(x.dtype)
         if not self.ops.triton or name not in self.dense:
             if (
                 self.ops.triton

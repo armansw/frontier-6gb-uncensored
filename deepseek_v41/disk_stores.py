@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from bisect import bisect_left
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from math import isqrt
@@ -334,19 +335,92 @@ class DiskEngramStore(_Rows):
         return raw, scales
 
 
+class HostExpertLRU:
+    """Byte-bounded Tier-2 host RAM expert cache shared across streamed banks."""
+
+    def __init__(self, capacity_bytes: int):
+        if capacity_bytes < 0:
+            raise ValueError("negative host cache capacity")
+        self.capacity_bytes = int(capacity_bytes)
+        self.used_bytes = 0
+        self.hits = 0
+        self.misses = 0
+        self.evictions = 0
+        self._entries: OrderedDict[tuple, object] = OrderedDict()
+        self._sizes: dict[tuple, int] = {}
+        self._lock = Lock()
+
+    def get(self, key):
+        if self.capacity_bytes <= 0:
+            return None
+        with self._lock:
+            val = self._entries.get(key)
+            if val is None:
+                self.misses += 1
+                return None
+            self._entries.move_to_end(key)
+            self.hits += 1
+            return val
+
+    def put(self, key, buf, size: int):
+        if self.capacity_bytes <= 0 or size > self.capacity_bytes:
+            return
+        with self._lock:
+            if key in self._entries:
+                self._entries.move_to_end(key)
+                return
+            while self.used_bytes + size > self.capacity_bytes and self._entries:
+                old_key, _ = self._entries.popitem(last=False)
+                self.used_bytes -= self._sizes.pop(old_key)
+                self.evictions += 1
+            self._entries[key] = buf
+            self._sizes[key] = size
+            self.used_bytes += size
+
+    def reset_stats(self):
+        with self._lock:
+            self.hits = self.misses = self.evictions = 0
+
+    def clear(self):
+        with self._lock:
+            self._entries.clear()
+            self._sizes.clear()
+            self.used_bytes = 0
+            self.hits = self.misses = self.evictions = 0
+
+
 class UnifiedExpertLRU:
     """One LRU across layers. Values stay packed and are charged their actual record bytes.
 
     upload(layer, uint8_tensor) places a record on its consuming device. With host
-    backing the cold traffic counts host transfers separately from SSD reads.
+    backing (full file or bounded HostExpertLRU) the cold traffic counts host transfers
+    separately from SSD reads.
     """
 
-    def __init__(self, cache_bytes, *, host_ram_cache=False, upload=None):
+    def __init__(
+        self,
+        cache_bytes,
+        *,
+        host_ram_cache=False,
+        host_cache: HostExpertLRU | None = None,
+        tag: str = "single",
+        io_workers: int = 8,
+        upload=None,
+    ):
         if cache_bytes < 0:
             raise ValueError("negative cache capacity")
         self.cache_bytes = int(cache_bytes)
-        self.host_ram_cache = host_ram_cache
+        self.host_cache = host_cache
+        self.host_ram_cache = bool(host_ram_cache) and host_cache is None
+        self.tag = tag
         self.upload = upload or (lambda layer, x: x)
+        self._io_pool = (
+            ThreadPoolExecutor(
+                max_workers=io_workers, thread_name_prefix=f"ds-expert-{tag}"
+            )
+            if io_workers > 1
+            else None
+        )
         self.sources = {}
         # A dense host index makes a hot routed batch one vector gather and
         # one timestamp update. Keep device pointers alive via the object array.
@@ -361,8 +435,8 @@ class UnifiedExpertLRU:
 
     def reset_stats(self):
         self.hits = self.misses = self.evictions = self.cold_bytes = self.ssd_bytes = (
-            self.tokens
-        ) = 0
+            self.host_hits
+        ) = self.tokens = 0
 
     def clear(self):
         """Evict every cached expert while preserving the registered backing stores."""
@@ -404,40 +478,69 @@ class UnifiedExpertLRU:
     def _buffer(self, raw):
         return np.frombuffer(raw, dtype=np.uint8)
 
-    def get(self, layer_id, expert_id):
-        src, size, count = self.sources[layer_id]
-        if not 0 <= expert_id < count:
-            raise IndexError((layer_id, expert_id))
-        ix = self.starts[layer_id] + expert_id
-        self.clock += 1
-        if self.entries[ix] is not None:
-            self.hits += 1
-            self.recency[ix] = self.clock - 1
-            return self.entries[ix]
+    def _read_cold_host(self, layer_id: int, expert_id: int):
+        """Fetch raw packed bytes from full host slab, bounded HostExpertLRU, or NVMe SSD."""
+        src, size, _ = self.sources[layer_id]
         offset = expert_id * size
-        if isinstance(src, int):
-            raw = _read(src, size, offset)
-            buf = self._buffer(raw)
-            self.ssd_bytes += size
-        else:
-            buf = src[offset : offset + size]
-        self.cold_bytes += size
-        self.misses += 1
-        if size <= self.cache_bytes:
+        if not isinstance(src, int):
+            return src[offset : offset + size], False, True
+        key = (self.tag, layer_id, expert_id)
+        if self.host_cache is not None:
+            cached = self.host_cache.get(key)
+            if cached is not None:
+                return cached, False, True
+        raw = _read(src, size, offset)
+        buf = self._buffer(raw)
+        if self.host_cache is not None:
+            self.host_cache.put(key, buf, size)
+        return buf, True, False
+
+    def _insert_uploaded(self, ix: int, size: int, value, protected=None):
+        if size <= self.cache_bytes and self.cache_bytes > 0:
             while self.used_bytes + size > self.cache_bytes:
-                oldest = self.recency.argmin()
+                if protected is not None and len(protected):
+                    saved = self.recency[protected].copy()
+                    self.recency[protected] = np.iinfo(np.int64).max
+                    oldest = int(self.recency.argmin())
+                    self.recency[protected] = saved
+                    if self.entries[oldest] is None:
+                        oldest = int(self.recency.argmin())
+                else:
+                    oldest = int(self.recency.argmin())
+                if self.entries[oldest] is None:
+                    break
                 self.used_bytes -= int(self.sizes[oldest])
                 self.recency[oldest] = np.iinfo(np.int64).max
                 self.entries[oldest] = None
                 self.addresses[oldest] = 0
                 self.evictions += 1
-        value = self.upload(layer_id, buf)
-        if size <= self.cache_bytes:
-            self.entries[ix] = value
+            if self.used_bytes + size <= self.cache_bytes:
+                self.entries[ix] = value
+                self.clock += 1
+                self.recency[ix] = self.clock - 1
+                if hasattr(value, "data_ptr"):
+                    self.addresses[ix] = value.data_ptr()
+                self.used_bytes += size
+
+    def get(self, layer_id, expert_id):
+        _, size, count = self.sources[layer_id]
+        if not 0 <= expert_id < count:
+            raise IndexError((layer_id, expert_id))
+        ix = self.starts[layer_id] + expert_id
+        if self.entries[ix] is not None:
+            self.clock += 1
+            self.hits += 1
             self.recency[ix] = self.clock - 1
-            if hasattr(value, "data_ptr"):
-                self.addresses[ix] = value.data_ptr()
-            self.used_bytes += size
+            return self.entries[ix]
+        buf, from_ssd, from_host = self._read_cold_host(layer_id, expert_id)
+        if from_ssd:
+            self.ssd_bytes += size
+        if from_host:
+            self.host_hits += 1
+        self.cold_bytes += size
+        self.misses += 1
+        value = self.upload(layer_id, buf)
+        self._insert_uploaded(ix, size, value)
         return value
 
     @property
@@ -449,6 +552,9 @@ class UnifiedExpertLRU:
         return self.cold_bytes / max(1, self.tokens)
 
     def close(self):
+        if getattr(self, "_io_pool", None) is not None:
+            self._io_pool.shutdown(wait=True)
+            self._io_pool = None
         for src, _, _ in self.sources.values():
             if isinstance(src, int):
                 os.close(src)

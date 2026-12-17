@@ -35,6 +35,34 @@ with CUDARuntime("model", preset="80gb_h100", host_ram_cache=True,
 
 Streaming tiers cache experts in host memory by default. Use `--no-host-ram-cache` to read cold experts directly from disk. For an existing download, keep the Engram directory beside the model under its repository name, or pass `engram_dir` to the constructor.
 
+### Running DeepSeek-V4.1-Flash-1214 on 6 GB GPUs + Host RAM + NVMe SSD
+
+Ada Lovelace (`SM 8.9`, e.g. RTX 4050 / 4060 Laptop & Desktop) and newer GPUs can run `DeepSeek-V4.1-Flash-1214` (`deepseek-v41-6gb`, backed by `69-175GB` stacked `0.5 + 2.0 bit` or `27-177GB`) inside **2.5–5.2 GB of GPU VRAM** by streaming both `0.5-bit` base experts (`34.3 GB`) and conditional `2.0-bit` residual experts (`136.2 GB`) through a 3-tier cache (`GPU VRAM LRU` → byte-bounded `--cpu-cache-mb` Host-RAM LRU → parallel QD=8 NVMe SSD `os.pread`), while keeping `embed.bin` (`1.32 GB`) and `engram-fp4` (`104.5 GB`) streamed directly from SSD (`0 MB` VRAM) and evaluating the `497 MB` `lm6` output head in `16K`-row GPU chunks:
+
+| Low-VRAM preset | Spine GPU layers | Output head | Default GPU expert LRU | Default Tier-2 Host-RAM cache | Target GPU VRAM |
+|---|---:|---|---:|---:|---:|
+| `6gb_ssd` | `40 / 40` (resident) | Pinned host, chunked GPU | `512 MB` base + `256 MB` res | `16,384 MB` (auto-capped to 55% RAM) | ~4.8–5.2 GB |
+| `4.8gb` | `32 / 40` + async double-buffer | Pinned host, chunked GPU | `384 MB` base + `256 MB` res | `16,384 MB` (auto-capped to 55% RAM) | ~4.1–4.5 GB |
+| `3.5gb` | `20 / 40` + async double-buffer | Pinned host, chunked GPU | `256 MB` base + `128 MB` res | `14,336 MB` (auto-capped to 55% RAM) | ~2.8–3.3 GB |
+| `2.5gb` | `10 / 40` + async double-buffer | Pinned host, chunked GPU | `192 MB` base + `128 MB` res | `12,288 MB` (auto-capped to 55% RAM) | ~1.9–2.3 GB |
+
+```sh
+# Full 0.5 + 2.0 bit stacked download (~279 GB on NVMe SSD: 175 GB model + 104 GB engram-fp4)
+lamq download deepseek-v41-6gb --directory ./ds41-6gb --engram fp4
+
+# Or compact 0.5-bit base-only download (~143 GB on NVMe SSD: skips 136 GB residual files)
+lamq download deepseek-v41-6gb --directory ./ds41-6gb --engram fp4 --base-only
+
+# Run or serve on a 6 GB GPU (switch --router-mode stock|balanced|fast|base-only to trade SSD I/O for precision)
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+  lamq run ./ds41-6gb --device cuda --preset 4.8gb --engram fp4 --router-mode fast \
+    --cpu-cache-mb 16384 -p "What is 17 times 23?"
+
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+  lamq serve ./ds41-6gb --device cuda --preset 4.8gb --engram fp4 --router-mode balanced \
+    --cpu-cache-mb 16384 --port 8081
+```
+
 ## Inkling-2-Mini and Sovereign
 
 Install with `python -m pip install -e '.[cuda]'` (or `pip install "lookatmyquant[cuda] @ git+https://github.com/ShinMegamiBoson/lookatmyquant.git"`) and use the same `lamq` command as on Apple Silicon.

@@ -15,6 +15,7 @@ import numpy as np
 
 from deepseek_v41 import arch, runtime
 from deepseek_v41 import codecs as codes
+from deepseek_v41.abliterate import resolve_abliterator
 from deepseek_v41.bundle import companions as resolve_companions
 from deepseek_v41.bundle import open_stores, prepare
 from deepseek_v41.disk_stores import UnifiedExpertLRU
@@ -350,9 +351,19 @@ class MLXRuntime(runtime.BundleRuntime, arch.DeepSeekCore):
         tokenizer=None,
         kv_dtype="fp4",
         reproducible=False,
+        abliterate=None,
+        abliterate_scale=None,
+        abliterate_norm_preserve=None,
     ):
         root = Path(directory)
         self.manifest = m = codes.read_manifest(root)
+        self.abliterator = resolve_abliterator(
+            root,
+            m,
+            abliterate,
+            scale=abliterate_scale,
+            norm_preserve=abliterate_norm_preserve,
+        )
         c = arch.DeepSeekV41Config(**m["config"])
         paths, preset, host_ram_cache = prepare(
             root,

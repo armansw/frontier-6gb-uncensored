@@ -700,7 +700,7 @@ def test_half_bit_packed_kernel_on_cuda(tmp_path):
     from runtime_cuda.deepseek_v41 import CUDARuntime, triton_kernels
 
     if not triton_kernels.available("cuda"):
-        pytest.skip("Triton on Hopper or newer is required")
+        pytest.skip("Triton on Ada (SM 8.9) or newer is required")
     root = _bundle(tmp_path, "69-175GB")
     with torch.inference_mode(), CUDARuntime(root, device_map="cuda:0") as model:
         # Both gate and down projections exercised the two-word gather that
@@ -712,3 +712,185 @@ def test_half_bit_packed_kernel_on_cuda(tmp_path):
             weights = torch.ones_like(ids, dtype=torch.float32)
             out = bank.forward_routed(0, x, ids, weights, weights > 0)
             assert out.shape == x.shape and torch.isfinite(out).all()
+
+
+def test_low_vram_6gb_ssd_streaming_and_spine_offload(tmp_path):
+    torch = pytest.importorskip("torch")
+    from runtime_cuda.deepseek_v41 import CUDARuntime, load_deepseek_v41
+
+    device = "cuda:0" if torch.cuda.is_available() else "cpu"
+    dtype = torch.bfloat16 if device.startswith("cuda") else torch.float32
+    root = _bundle(tmp_path, "69-175GB")
+    prompt = [1, 7, 2, 4]
+
+    with CUDARuntime(root, device_map=device, dtype=dtype, preset="all") as ref:
+        ref_pre = ref.prefill(prompt).float().cpu()
+        ref_dec = ref.decode([3]).float().cpu()
+
+    # Exercise 3-tier streaming (tiny GPU LRU + bounded HostExpertLRU + SSD),
+    # streamed 0.5-bit base experts, chunked CPU head, and async spine offloading.
+    with CUDARuntime(
+        root,
+        device_map=device,
+        dtype=dtype,
+        preset="3.5gb",
+        cache_mb=0.001,
+        base_cache_mb=0.001,
+        cpu_cache_mb=8,
+        spine_gpu_layers=1,
+        offload_head=True,
+    ) as low:
+        pre = low.prefill(prompt).float().cpu()
+        dec1 = low.decode([3]).float().cpu()
+        # Re-run to hit Tier-2 HostExpertLRU after GPU Tier-1 eviction.
+        low.reset_cache()
+        _ = low.prefill(prompt)
+        _ = low.decode([3])
+        tel = low.telemetry()
+        torch.testing.assert_close(pre, ref_pre, rtol=1e-2, atol=2e-2)
+        torch.testing.assert_close(dec1, ref_dec, rtol=1e-2, atol=2e-2)
+        assert tel["host_cache_hits"] > 0
+
+    # Exercise --router-mode base-only against a 143 GB partial download (missing res files).
+    with load_deepseek_v41(
+        root, device_map=device, dtype=dtype, preset="6gb_ssd", router_mode="base-only"
+    ) as base_ref:
+        b_pre = base_ref.prefill(prompt).float().cpu()
+        b_dec = base_ref.decode([3]).float().cpu()
+        assert base_ref.telemetry()["expand_frac"] == 0.0
+
+    for res_file in (root / "experts").glob("res_layer_*.bin"):
+        res_file.unlink()
+
+    with load_deepseek_v41(
+        root, device_map=device, dtype=dtype, preset="6gb_ssd", base_only=True
+    ) as stripped:
+        s_pre = stripped.prefill(prompt).float().cpu()
+        s_dec = stripped.decode([3]).float().cpu()
+        torch.testing.assert_close(s_pre, b_pre, rtol=1e-3, atol=1e-3)
+        torch.testing.assert_close(s_dec, b_dec, rtol=1e-3, atol=1e-3)
+        assert stripped.telemetry()["expand_frac"] == 0.0
+
+
+def test_exact_algebraic_weight_orthogonalization_and_cli_abliterate(tmp_path):
+    torch = pytest.importorskip("torch")
+    from deepseek_v41.abliterate import Abliterator
+    from runtime_cuda import cli as cuda_cli
+    from runtime_cuda.deepseek_v41 import CUDARuntime
+
+    root = _bundle(tmp_path, "69-175GB")
+    rng = np.random.default_rng(42)
+    # Construct a random rank-2 orthonormal refusal subspace per layer (dim=256, n_layers=2)
+    basis = np.zeros((2, 2, 256), dtype=np.float32)
+    for lid in range(2):
+        q, _ = np.linalg.qr(rng.standard_normal((256, 2)))
+        basis[lid] = q.T.astype(np.float32)
+    ablit = Abliterator(
+        basis=basis,
+        active_layers=np.array([1, 1], dtype=np.uint8),
+        layer_scores=np.array([1.0, 1.5], dtype=np.float32),
+        scale=1.0,
+        norm_preserve=False,
+    )
+    cart_path = ablit.save(root / "abliteration.safetensors")
+
+    prompt = [1, 7, 2]
+    # 1. Compare cartridge projection against physically rewriting attn.wo_b,
+    # shared_experts.w2, and EVERY decoded routed expert w2 matrix by (I - R^T R) W!
+    with CUDARuntime(
+        root,
+        device_map="cpu",
+        dtype=torch.float32,
+        abliterate=cart_path,
+        abliterate_norm_preserve=False,
+    ) as projected:
+        proj_pre = projected.prefill(prompt)
+        proj_dec = projected.decode([3])
+
+    with CUDARuntime(root, device_map="cpu", dtype=torch.float32) as physical:
+        for lid in range(2):
+            r = torch.from_numpy(basis[lid])  # [2, 256]
+            p_mat = torch.eye(256) - r.T @ r  # [256, 256]
+            for suffix in ("attn.wo_b.weight", "ffn.shared_experts.w2.weight"):
+                key = f"layers.{lid}.{suffix}"
+                physical.weights[key] = p_mat @ physical.weights[key]
+        orig_get = physical.expert_bank.get
+
+        def ortho_get(lid, eid, expand=False):
+            w1, w2, w3 = orig_get(lid, eid, expand)
+            r = torch.from_numpy(basis[lid]).to(w2)
+            w2_ortho = w2 - r.T @ (r @ w2)
+            return (w1, w2_ortho, w3)
+
+        physical.expert_bank.get = ortho_get
+        phys_pre = physical.prefill(prompt)
+        phys_dec = physical.decode([3])
+
+    torch.testing.assert_close(proj_pre, phys_pre, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(proj_dec, phys_dec, rtol=1e-4, atol=1e-4)
+
+    # 2. Verify end-to-end `lamq abliterate` CLI calibration + `--abliterate` CUDA FastDecodeEngine!
+    pairs_path = tmp_path / "pairs.json"
+    pairs_path.write_text(
+        json.dumps(
+            {
+                "refusal": ["1 2 3", "4 5 6", "7 8 9"],
+                "harmless": ["10 11 12", "13 14 15", "16 17 18"],
+            }
+        )
+    )
+    dev = "cuda" if torch.cuda.is_available() else "mlx"
+    out_cart = tmp_path / "calibrated.safetensors"
+    rc = cuda_cli.main(
+        [
+            "abliterate",
+            str(root),
+            "--device",
+            dev,
+            "--preset",
+            "3.5gb",
+            "--engram",
+            "fp8",
+            "--pairs",
+            str(pairs_path),
+            "--samples",
+            "3",
+            "--rank",
+            "2",
+            "--output",
+            str(out_cart),
+            "--json",
+        ]
+    )
+    assert rc == 0 and out_cart.is_file()
+    loaded = Abliterator.load(out_cart)
+    assert loaded.shape_info() if hasattr(loaded, "shape_info") else (loaded.n_layers, loaded.rank, loaded.dim) == (2, 2, 256)
+    # Check orthonormality R_l R_l^T == I_2 on active layers
+    for lid in range(2):
+        if loaded.active_layers[lid]:
+            gram = loaded.basis[lid] @ loaded.basis[lid].T
+            np.testing.assert_allclose(gram, np.eye(2), atol=1e-5)
+
+    rc_bench = cuda_cli.main(
+        [
+            "bench",
+            str(root),
+            "--device",
+            dev,
+            "--preset",
+            "3.5gb",
+            "--engram",
+            "fp8",
+            "--abliterate",
+            str(out_cart),
+            "--abliterate-scale",
+            "1.15",
+            "-p",
+            "2",
+            "--max-tokens",
+            "4",
+            "--reasoning-effort",
+            "0",
+        ]
+    )
+    assert rc_bench == 0

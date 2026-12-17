@@ -11,11 +11,56 @@ from .codecs import FORMAT, read_manifest
 PREFIX = "shinmegamiboson/DeepSeek-V4.1-Flash-1214-LookAtMyQuant-"
 TIERS = ("297GB", "215GB", "181GB", "99-209GB", "69-175GB", "27-177GB")
 COMPANIONS = ("engram-fp8", "engram-fp4", "dspark", "vision")
+
+# Virtual low-VRAM + SSD streaming presets available on any stacked_cond or pure_lru bundle.
+LOW_VRAM_PRESETS = {
+    "6gb_ssd": {
+        "cache_mb": 256,
+        "base_cache_mb": 512,
+        "cpu_cache_mb": 16384,
+        "spine_gpu_layers": 40,
+        "offload_head": True,
+        "stream_base": True,
+        "max_seq_len": 16384,
+        "max_batch_size": 1,
+    },
+    "4.8gb": {
+        "cache_mb": 256,
+        "base_cache_mb": 384,
+        "cpu_cache_mb": 16384,
+        "spine_gpu_layers": 32,
+        "offload_head": True,
+        "stream_base": True,
+        "max_seq_len": 16384,
+        "max_batch_size": 1,
+    },
+    "3.5gb": {
+        "cache_mb": 128,
+        "base_cache_mb": 256,
+        "cpu_cache_mb": 14336,
+        "spine_gpu_layers": 20,
+        "offload_head": True,
+        "stream_base": True,
+        "max_seq_len": 8192,
+        "max_batch_size": 1,
+    },
+    "2.5gb": {
+        "cache_mb": 128,
+        "base_cache_mb": 192,
+        "cpu_cache_mb": 12288,
+        "spine_gpu_layers": 10,
+        "offload_head": True,
+        "stream_base": True,
+        "max_seq_len": 8192,
+        "max_batch_size": 1,
+    },
+}
 CATALOG = {
     "deepseek-v41-" + name.split("-")[0].lower().removesuffix("gb") + "gb": PREFIX
     + name
     for name in TIERS
 }
+CATALOG["deepseek-v41-6gb"] = PREFIX + "69-175GB"
 CATALOG.update({"deepseek-v41-" + name: PREFIX + name for name in COMPANIONS})
 
 
@@ -161,6 +206,17 @@ def companions(
     )
 
 
+def available_presets(m):
+    choices = dict(m["presets"])
+    if m.get("tier") in ("stacked_cond", "pure_lru"):
+        for name, spec in LOW_VRAM_PRESETS.items():
+            if name not in choices:
+                # Inherit the manifest's native expansion threshold when present.
+                first_thresh = next(iter(m["presets"].values()))[1]
+                choices[name] = [spec["cache_mb"], first_thresh]
+    return choices
+
+
 def prepare(root, m, backend, preset, host_ram_cache, **kwargs):
     paths = companions(root, m, **kwargs)
     if paths.dspark_dir:
@@ -175,13 +231,17 @@ def prepare(root, m, backend, preset, host_ram_cache, **kwargs):
         m.update(dspark_path=str(file), dspark_packed=packed, dspark_manifest=str(meta))
     if paths.vision_dir:
         m["vision_path"] = str(paths.vision_dir.resolve() / "vision.safetensors")
+    choices = available_presets(m)
     preset = preset or default_preset(m, backend)
-    if preset not in m["presets"]:
+    if preset not in choices:
         raise ValueError(
-            f"Unknown preset {preset}. Choose from {', '.join(m['presets'])}"
+            f"Unknown preset {preset}. Choose from {', '.join(choices)}"
         )
     if host_ram_cache is None:
-        host_ram_cache = m["tier"] in ("stacked_cond", "pure_lru")
+        if preset in LOW_VRAM_PRESETS:
+            host_ram_cache = False
+        else:
+            host_ram_cache = m["tier"] in ("stacked_cond", "pure_lru")
     return paths, preset, host_ram_cache
 
 
@@ -216,19 +276,27 @@ def resolve_deepseek_bundle(
     revision=None,
     local_dir=None,
     token=False,
+    base_only=False,
     **options,
 ):
     """Resolve a local tier or a pinned snapshot and fetch just its requested companions."""
     from runtime_cuda.downloads import resolve_path
 
-    def fetch(repo, destination=None, revision=None):
-        return resolve_path(repo, revision=revision, local_dir=destination, token=token)
+    def fetch(repo, destination=None, revision=None, *, skip_res=False):
+        extra = (
+            {"ignore_patterns": ("experts/res_layer_*.bin",)} if skip_res else {}
+        )
+        return resolve_path(
+            repo, revision=revision, local_dir=destination, token=token, **extra
+        )
 
+    if str(source) == "deepseek-v41-6gb" and engram is None and "engram_format" not in options and "engram_dir" not in options:
+        engram = "fp4"
     repo = CATALOG.get(str(source), source)
-    root = fetch(repo, local_dir, revision)
+    root = fetch(repo, local_dir, revision, skip_res=bool(base_only))
     if str(repo) in {PREFIX + name for name in COMPANIONS}:
         return Bundle(root)
-    m = read_manifest(root)
+    m = read_manifest(root, allow_missing_residuals=True)
     if engram is not None:
         options["engram_format" if engram in ("fp4", "fp8") else "engram_dir"] = engram
     if drafter not in (None, "none"):
@@ -245,7 +313,15 @@ def resolve_deepseek_bundle(
 
 
 def open_runtime(
-    cls, source, *, engram=None, drafter=None, vision=None, revision=None, **options
+    cls,
+    source,
+    *,
+    engram=None,
+    drafter=None,
+    vision=None,
+    revision=None,
+    base_only=False,
+    **options,
 ):
     selection = {
         key: options.pop(key)
@@ -259,6 +335,10 @@ def open_runtime(
         )
         if key in options
     }
+    if str(source) == "deepseek-v41-6gb" and options.get("preset") is None:
+        options["preset"] = "6gb_ssd"
+    if base_only and options.get("router_mode") is None:
+        options["router_mode"] = "base-only"
     if CATALOG.get(str(source), source) in {PREFIX + x for x in COMPANIONS}:
         raise ValueError(
             "Select a DeepSeek tier as the model and pass companion weights as options"
@@ -269,6 +349,7 @@ def open_runtime(
         drafter=drafter,
         vision=vision,
         revision=revision,
+        base_only=base_only,
         **selection,
     )
     return cls(paths.directory, **paths.options(), **options)

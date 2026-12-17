@@ -75,15 +75,28 @@ def expert_bytes(dim, inter, rate):
     return sum(a + b for _, _, a, b in expert_layout(dim, inter, rate))
 
 
-def read_manifest(directory):
+def read_manifest(directory, *, allow_missing_residuals=False):
     root = Path(directory)
     m = json.loads((root / "manifest.json").read_text())
     if m["format"] != FORMAT or m["tier"] not in TIERS:
         raise ValueError("unsupported bundle")
+    res_paths = (
+        {
+            layer["res"]["path"]
+            for layer in m.get("layers", ())
+            if isinstance(layer, dict) and "res" in layer
+        }
+        if allow_missing_residuals and m["tier"] == "stacked_cond"
+        else set()
+    )
     total = 0
     for files in (m["files"], m["companion_bytes"]):
         for path, size in files.items():
-            if (root / path).stat().st_size != size:
+            full = root / path
+            if path in res_paths and not full.exists():
+                total += size
+                continue
+            if full.stat().st_size != size:
                 raise ValueError(f"wrong size for {path}")
             total += size
     if total != m["total_bytes"]:

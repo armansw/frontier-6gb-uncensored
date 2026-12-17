@@ -7,7 +7,7 @@ import numpy as np
 import torch
 
 from deepseek_v41 import disk_stores as base
-from deepseek_v41.disk_stores import EngramLayout, _read_shard, _rows
+from deepseek_v41.disk_stores import EngramLayout, HostExpertLRU, _read_shard, _rows
 
 
 class NgramHashState(torch.nn.Module):
@@ -168,13 +168,55 @@ class UnifiedExpertLRU(base.UnifiedExpertLRU):
     def _buffer(self, raw):
         return torch.frombuffer(bytearray(raw), dtype=torch.uint8)
 
+    def _upload_fast(self, layer_id, buf):
+        if buf.is_pinned() or not torch.cuda.is_available():
+            return self.upload(layer_id, buf)
+        probe = self.upload(layer_id, buf[:0])
+        if probe.device.type != "cuda":
+            return self.upload(layer_id, buf)
+        dev = probe.device
+        size = buf.numel()
+        rings = getattr(self, "_staging_rings", None)
+        if rings is None:
+            rings = self._staging_rings = {}
+            self._staging_cursor = {}
+        key = (dev, size)
+        if key not in rings:
+            try:
+                rings[key] = [
+                    (
+                        torch.empty(size, dtype=torch.uint8, pin_memory=True),
+                        torch.cuda.Event(),
+                        False,
+                    )
+                    for _ in range(8)
+                ]
+                self._staging_cursor[key] = 0
+            except RuntimeError:
+                rings[key] = None
+        ring = rings[key]
+        if ring is None:
+            return self.upload(layer_id, buf)
+        slot = self._staging_cursor[key]
+        self._staging_cursor[key] = (slot + 1) % len(ring)
+        pinned, event, pending = ring[slot]
+        if pending and not event.query():
+            event.synchronize()
+        pinned.copy_(buf)
+        dst = torch.empty(size, dtype=torch.uint8, device=dev)
+        stream = torch.cuda.current_stream(dev)
+        dst.copy_(pinned, non_blocking=True)
+        event.record(stream)
+        ring[slot] = (pinned, event, True)
+        return dst
+
     def get_many(self, layer_id, wanted):
         """Retain all routed records for one launch, even if the batch exceeds capacity."""
         active = np.unique(wanted.detach().cpu().numpy())
         active = active[active != -1]
         if not len(active):
             return None, ()
-        count = self.sources[layer_id][2]
+        _, size, count = self.sources[layer_id]
         if active[0] < 0 or active[-1] >= count:
             raise IndexError(layer_id)
         ix = active + self.starts[layer_id]
@@ -186,9 +228,38 @@ class UnifiedExpertLRU(base.UnifiedExpertLRU):
         self.hits += hits
         self.recency[ix[hot]] = self.clock + np.arange(hits)
         self.clock += hits
-        # Only genuinely cold records require individual disk reads/uploads.
-        for j in np.flatnonzero(~hot):
-            e = int(active[j])
-            records[j] = self.get(layer_id, e)
-            pointers[e] = records[j].data_ptr()
+        cold_pos = np.flatnonzero(~hot)
+        if len(cold_pos):
+            cold_experts = [int(active[j]) for j in cold_pos]
+            if len(cold_experts) > 1 and self._io_pool is not None:
+                fetched = list(
+                    self._io_pool.map(
+                        lambda e: self._read_cold_host(layer_id, e), cold_experts
+                    )
+                )
+            else:
+                fetched = [self._read_cold_host(layer_id, e) for e in cold_experts]
+            for j, e, (buf, from_ssd, from_host) in zip(
+                cold_pos, cold_experts, fetched
+            ):
+                if from_ssd:
+                    self.ssd_bytes += size
+                if from_host:
+                    self.host_hits += 1
+                self.cold_bytes += size
+                self.misses += 1
+                uploaded = self._upload_fast(layer_id, buf)
+                self._insert_uploaded(int(ix[j]), size, uploaded, protected=ix)
+                records[j] = uploaded
+                pointers[e] = uploaded.data_ptr()
         return torch.from_numpy(pointers).to(wanted.device), tuple(records)
+
+    def close(self):
+        if hasattr(self, "_staging_rings"):
+            for ring in self._staging_rings.values():
+                if ring:
+                    for _, event, pending in ring:
+                        if pending:
+                            event.synchronize()
+            self._staging_rings.clear()
+        super().close()

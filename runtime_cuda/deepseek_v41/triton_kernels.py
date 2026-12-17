@@ -25,7 +25,7 @@ def available(device):
         triton is not None
         and torch.device(device).type == "cuda"
         and torch.cuda.is_available()
-        and torch.cuda.get_device_capability(device)[0] >= 9
+        and torch.cuda.get_device_capability(device) >= (8, 9)
     )
 
 

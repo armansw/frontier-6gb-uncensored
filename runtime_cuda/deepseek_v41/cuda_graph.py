@@ -238,12 +238,25 @@ class FastDecodeEngine:
             d: [i for i, dev in enumerate(model.devices) if dev == d]
             for d in self.devices
         }
-        stacked = bool(self.lru.sources) and bank.threshold is not None
+        dynamic_host = (
+            getattr(bank, "stream_base", False)
+            or getattr(model, "offload_head", False)
+            or getattr(model, "_spine_offloader", None) is not None
+        )
+        stacked = (
+            bool(self.lru.sources)
+            and bank.threshold is not None
+            and not dynamic_host
+        )
         policy = getattr(model, "streaming_policy", "layer")
         if policy not in ("layer", "segments", "eager"):
             raise ValueError("invalid streaming policy")
         self.streaming = stacked and (policy != "eager" if capture else width == 1)
-        self.capture = capture and (not self.lru.sources or self.streaming)
+        self.capture = (
+            capture
+            and not dynamic_host
+            and (not self.lru.sources or self.streaming)
+        )
         self.layerwise = self.capture and self.streaming and policy == "layer"
         self.segmented = self.capture and self.streaming and policy == "segments"
         self.part_replays = 0
@@ -597,6 +610,8 @@ class FastDecodeEngine:
                     fast.route_counter.reset(token)
             else:
                 v = m._moe(name, v, i, None)
+            if getattr(m, "abliterator", None) is not None and i < c.n_layers:
+                v = m.abliterator.project_torch(v, i)
             x, pre = fast.triton_hc_decode(x, comb, post, v), nxt
         return x, pre
 
@@ -617,35 +632,38 @@ class FastDecodeEngine:
         bank.decode_state = None if fallback else state
         try:
             for i in self.layers[d]:
-                prefix = f"layers.{i}"
-                if i in c.engram_layer_ids:
+                with m.spine_layer_context(i):
+                    prefix = f"layers.{i}"
+                    if i in c.engram_layer_ids:
 
-                    def engram(
-                        v, data, name=prefix + ".engram", disk=i in m.engram_stores
+                        def engram(
+                            v, data, name=prefix + ".engram", disk=i in m.engram_stores
+                        ):
+                            return m._engram(
+                                name, v, data, _Rows(data) if disk else None, None
+                            )
+
+                        if not fast.serial_rows.get():
+                            x = engram(x, inputs[i])
+                        else:
+                            x = torch.cat(
+                                [
+                                    engram(v, row)
+                                    for v, row in zip(
+                                        x.split(1, 1), inputs[i].split(1, 1)
+                                    )
+                                ],
+                                1,
+                            )
+                    if self.width > 1 and i in c.dspark_target_layer_ids:
+                        hidden.append(o.sum(x, 2) / c.hc_mult)
+                    x, pre = self._layer(prefix, x, pre, i, shared, slots, commit)
+                    if (
+                        state.segment_boundary is not None
+                        and (i + 1) % 5 == 0
+                        and i != self.layers[d][-1]
                     ):
-                        return m._engram(
-                            name, v, data, _Rows(data) if disk else None, None
-                        )
-
-                    if not fast.serial_rows.get():
-                        x = engram(x, inputs[i])
-                    else:
-                        x = torch.cat(
-                            [
-                                engram(v, row)
-                                for v, row in zip(x.split(1, 1), inputs[i].split(1, 1))
-                            ],
-                            1,
-                        )
-                if self.width > 1 and i in c.dspark_target_layer_ids:
-                    hidden.append(o.sum(x, 2) / c.hc_mult)
-                x, pre = self._layer(prefix, x, pre, i, shared, slots, commit)
-                if (
-                    state.segment_boundary is not None
-                    and (i + 1) % 5 == 0
-                    and i != self.layers[d][-1]
-                ):
-                    state.segment_boundary(i)
+                        state.segment_boundary(i)
             if d != self.devices[-1]:
                 return (x, pre, *hidden)
             h = self._norm("norm", fast.triton_hc_decode(x, pre))

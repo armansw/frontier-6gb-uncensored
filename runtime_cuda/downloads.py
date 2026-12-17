@@ -83,7 +83,7 @@ def resolve_with_hub_cache(source, resolve, *, revision=None, allow_patterns=Non
                                       local_files_only=True, **selection))
 
 
-def resolve_path(path_or_repo, *, revision=None, drafter=False, target=None, local_dir=None, token=None):
+def resolve_path(path_or_repo, *, revision=None, drafter=False, target=None, local_dir=None, token=None, ignore_patterns=None):
     """Resolve a local pack, the published size name, or a Hugging Face repo ID.
 
     Downloaded LFS data is verified against the metadata for the resolved commit.
@@ -114,10 +114,16 @@ def resolve_path(path_or_repo, *, revision=None, drafter=False, target=None, loc
     patterns = ("*.json", weight_name or "*.safetensors") if drafter else MODEL_FILES
     if deepseek:
         patterns = ("*",)
-    files = [f for f in info.siblings if any(fnmatch(f.rfilename, pattern) for pattern in patterns)]
+    files = [
+        f
+        for f in info.siblings
+        if any(fnmatch(f.rfilename, pattern) for pattern in patterns)
+        and not any(fnmatch(f.rfilename, pat) for pat in (ignore_patterns or ()))
+    ]
     if weight_name and not any(f.rfilename == weight_name for f in files):
         raise ValueError(f"{repo} at {info.sha} has no {weight_name}")
-    path = Path(snapshot_download(repo_id=repo, revision=info.sha, allow_patterns=patterns, local_dir=local_dir, **hub))
+    extra = {"ignore_patterns": ignore_patterns} if ignore_patterns else {}
+    path = Path(snapshot_download(repo_id=repo, revision=info.sha, allow_patterns=patterns, local_dir=local_dir, **extra, **hub))
 
     def verify(file):
         local = path / file.rfilename
