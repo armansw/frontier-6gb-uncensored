@@ -2586,7 +2586,7 @@ function updateModelBranding() {
   }
   const sub = $("welcomeSub");
   if (sub && spec) {
-    const tags = [spec.name, spec.abliterated ? "Uncensored" : null, `RTX 4050 (${spec.vram})`, "Thermal Guard"];
+    const tags = [spec.name, spec.abliterated ? "Uncensored" : null, `RTX 4050 (${spec.vram})`];
     sub.textContent = tags.filter(Boolean).join(" · ");
   }
 }

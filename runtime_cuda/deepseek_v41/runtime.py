@@ -431,18 +431,33 @@ class BundleExpertBank(shared.BundleExpertBank):
 
 
 class _DraftExperts:
-    """Load directly into routed slabs, avoiding a second GPU copy at startup."""
+    """Load directly into routed slabs, avoiding a second GPU copy at startup.
 
-    def __init__(self, path, packed, c, device, state):
+    When ``host_offload=True`` (for 6 GB consumer GPUs), the ~3.9 GB draft
+    expert slabs stay in pinned host RAM and only the <=15 active experts per
+    draft block (~150 MB) are DMA-staged into a reusable GPU buffer.
+    """
+
+    def __init__(self, path, packed, c, device, state, *, host_offload=False):
         rate = "rtr2" if packed else "mxfp4"
         self.limit = c.swiglu_limit
+        self.device = torch.device(device)
+        self.host_offload = bool(host_offload and packed and self.device.type == "cuda")
         self.slabs = {}
         self.banks = {}
         n = c.get_moe_config(c.n_layers)[0]
         stride = codes.expert_bytes(c.dim, c.moe_inter_dim, rate)
+        self.stride = stride
         parts = {}
+        slab_dev = torch.device("cpu") if self.host_offload else self.device
         for j in range(c.n_mtp_layers):
-            slab = torch.empty((n, stride), dtype=torch.uint8, device=device)
+            if self.host_offload:
+                try:
+                    slab = torch.empty((n, stride), dtype=torch.uint8, pin_memory=True)
+                except RuntimeError:
+                    slab = torch.empty((n, stride), dtype=torch.uint8)
+            else:
+                slab = torch.empty((n, stride), dtype=torch.uint8, device=slab_dev)
             self.slabs[j] = slab
             blob = codes.ExpertBlob(slab, c.dim, c.moe_inter_dim, rate)
             parts[j] = [(w, s) for w, s, _ in blob.parts()]
@@ -455,7 +470,7 @@ class _DraftExperts:
                     continue
                 t = f.get_tensor(key)
                 if ".ffn.experts." not in name:
-                    state[name] = t.to(device)
+                    state[name] = t.to(self.device)
                     continue
                 _, layer, _, _, expert, proj, suffix = name.split(".")
                 j, e = int(layer), int(expert)
@@ -482,18 +497,55 @@ class _DraftExperts:
         for width in (c.dim, c.moe_inter_dim):
             b, signs = (tables[k] for k in codes.rotation_keys(width, 0))
             rotations.append((b.bfloat16(), signs))
+        self.table = tables[rate]
+        self.bits = int(2 * codes.RATES[rate])
+        self.projections = tuple(projections)
+        self.rotations = tuple(rotations)
+        if self.host_offload:
+            max_slots = max(20, c.dspark_block_size * max(1, c.dspark_n_activated_experts) + 4)
+            self.stage = torch.empty((max_slots, stride), dtype=torch.uint8, device=self.device)
+            self.stage_addr = (
+                torch.arange(max_slots, device=self.device, dtype=torch.int64)
+                .mul_(stride)
+                .add_(self.stage.data_ptr())
+            )
+            return
         for j, slab in self.slabs.items():
-            addr = torch.arange(n, device=device, dtype=torch.int64)
+            addr = torch.arange(n, device=self.device, dtype=torch.int64)
             addr.mul_(stride).add_(slab.data_ptr())
             self.banks[j] = fast.PackedBank(
                 addr,
-                tables[rate],
-                int(2 * codes.RATES[rate]),
-                tuple(projections),
-                tuple(rotations),
+                self.table,
+                self.bits,
+                self.projections,
+                self.rotations,
             )
 
     def __call__(self, j, x, ids, weights):
+        if self.host_offload:
+            uniq, inv = torch.unique(ids, return_inverse=True)
+            k = int(uniq.numel())
+            if k > self.stage.size(0):
+                self.stage = torch.empty((k, self.stride), dtype=torch.uint8, device=self.device)
+                self.stage_addr = (
+                    torch.arange(k, device=self.device, dtype=torch.int64)
+                    .mul_(self.stride)
+                    .add_(self.stage.data_ptr())
+                )
+            slab = self.slabs[j]
+            pinned = slab.is_pinned()
+            for slot, e in enumerate(uniq.cpu().tolist()):
+                self.stage[slot].copy_(slab[e], non_blocking=pinned)
+            bank = fast.PackedBank(
+                self.stage_addr[:k],
+                self.table,
+                self.bits,
+                self.projections,
+                self.rotations,
+            )
+            return fast.triton_rtr_moe_decode(
+                x, bank, None, inv.to(ids.dtype), weights, None, self.limit
+            )
         if self.banks:
             return fast.triton_rtr_moe_decode(
                 x, self.banks[j], None, ids, weights, None, self.limit
@@ -683,8 +735,7 @@ class CUDARuntime(shared.BundleRuntime, arch.DeepSeekV41Model):
             else:
                 weights.update(hf_tensors(root / m["hf_dir"], untouched, devices))
         fused_draft = (
-            cuda_graph
-            and not reproducible
+            not reproducible
             and dtype == torch.bfloat16
             and fast.available(devices[0])
         )
@@ -762,8 +813,16 @@ class CUDARuntime(shared.BundleRuntime, arch.DeepSeekV41Model):
         self._release_decode(discard=True)
         self.has_drafter = True
         if self.ops.triton:
+            host_offload = bool(
+                self.spine_gpu_layers is not None or self.offload_head
+            )
             self.draft_experts = _DraftExperts(
-                path, packed, self.config, self.devices[-1], self.weights
+                path,
+                packed,
+                self.config,
+                self.devices[-1],
+                self.weights,
+                host_offload=host_offload,
             )
         else:
             state = _read_weights(path, self.devices)
@@ -849,6 +908,9 @@ class CUDARuntime(shared.BundleRuntime, arch.DeepSeekV41Model):
             and self.cuda_graph
             and self.batch == 1
             and hasattr(self, "draft_experts")
+            and not getattr(self.draft_experts, "host_offload", False)
+            and self._spine_offloader is None
+            and not self.offload_head
             and main_hidden.size(1) <= arch.verification_width(self.config, verify_k)
             and self.position + self.config.dspark_block_size < self.config.max_seq_len
         ):
@@ -863,6 +925,9 @@ class CUDARuntime(shared.BundleRuntime, arch.DeepSeekV41Model):
             self.cuda_graph
             and self.ops.triton
             and self.batch == 1
+            and self._spine_offloader is None
+            and not self.offload_head
+            and not getattr(getattr(self, "draft_experts", None), "host_offload", False)
             and 1 < ids.size(1) <= self.config.dspark_block_size + 1
             and self.position + self.config.dspark_block_size < self.config.max_seq_len
         ):

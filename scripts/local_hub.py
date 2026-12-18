@@ -43,6 +43,8 @@ def _model_specs() -> list[dict]:
     inkling_dir = _hf_snapshot_dir("shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-0.6-8.7GB")
     qwen4_dir = _hf_snapshot_dir("shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-17.1GB")
     ds_dir = ROOT / "models/deepseek-v41-6gb"
+    ds_dspark_dir = ROOT / "models/DeepSeek-V4.1-Flash-1214-LookAtMyQuant-dspark"
+    ds_has_dspark = (ds_dspark_dir / "dspark_rtr2.safetensors").is_file()
     ds_ready = (ds_dir / "manifest.json").is_file() and (
         ROOT / "models/DeepSeek-V4.1-Flash-1214-LookAtMyQuant-engram-fp4/layer_1_weight.bin"
     ).is_file()
@@ -109,9 +111,13 @@ def _model_specs() -> list[dict]:
             "id": "deepseek-v41",
             "name": "DeepSeek-V4.1-Flash",
             "short": "DeepSeek V4.1",
-            "subtitle": "Frontier 749B MoE + Engram · NVMe SSD streaming",
+            "subtitle": (
+                "Frontier 749B MoE + Engram + DSpark (lossless speculative)"
+                if ds_has_dspark
+                else "Frontier 749B MoE + Engram · NVMe SSD streaming"
+            ),
             "badge": "749B",
-            "vram": "4.8 GB",
+            "vram": "3.8 GB" if ds_has_dspark else "4.8 GB",
             "ready": ds_ready,
             "abliterated": bool((ds_dir / "abliteration.safetensors").is_file()),
             "cmd": [
@@ -121,9 +127,10 @@ def _model_specs() -> list[dict]:
                 "--device",
                 "cuda",
                 "--preset",
-                "4.8gb",
+                "3.5gb" if ds_has_dspark else "4.8gb",
                 "--engram",
                 "fp4",
+                *(["--drafter", "rtr2"] if ds_has_dspark else []),
                 "--router-mode",
                 "fast",
                 "--cpu-cache-mb",
@@ -204,9 +211,9 @@ class BackendManager:
                 self.phase = f"Loading {spec['name']} onto RTX 4050…"
                 env = os.environ.copy()
                 env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
-                env.setdefault("LAMQ_MAX_GPU_TEMP", "72")
-                env.setdefault("LAMQ_MAX_CPU_TEMP", "78")
-                env.setdefault("LAMQ_MAX_NVME_TEMP", "66")
+                env.pop("LAMQ_MAX_GPU_TEMP", None)
+                env.pop("LAMQ_MAX_CPU_TEMP", None)
+                env.pop("LAMQ_MAX_NVME_TEMP", None)
                 env.update(spec["env"])
                 if not spec["abliterated"] and "--abliterate" in spec["cmd"]:
                     cmd = [c for c in spec["cmd"] if c != "--abliterate"]
