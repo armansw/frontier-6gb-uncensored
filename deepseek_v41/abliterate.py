@@ -436,18 +436,8 @@ def resolve_abliterator(
             )
         return None
     if abliterate is True or str(abliterate) == "auto":
-        local_candidate = root / manifest.get("abliteration", ABLITERATION_FILE)
-        if local_candidate.is_file():
-            return Abliterator.load(
-                local_candidate, scale=scale, norm_preserve=norm_preserve
-            )
-        bundled = Path(__file__).resolve().parent.parent / "cartridges" / "deepseek-v41-abliteration.safetensors"
-        if bundled.is_file():
-            return Abliterator.load(
-                bundled, scale=scale, norm_preserve=norm_preserve
-            )
         return Abliterator.load(
-            local_candidate,
+            root / manifest.get("abliteration", ABLITERATION_FILE),
             scale=scale,
             norm_preserve=norm_preserve,
         )
@@ -479,18 +469,35 @@ def calibrate_model_abliteration(
 
     n_layers = model.config.n_layers
     dim = model.config.dim
-    efforts = (0, 100) if dual_thinking else (reasoning_effort,)
+    if dual_thinking:
+        probe_specs = (
+            ("direct", 0, None),
+            ("think", 100, None),
+            ("mid_think", 100, "The user is asking me to"),
+        )
+    else:
+        probe_specs = (("direct" if not reasoning_effort else "think", reasoning_effort, None),)
+
+    def _encode_suffix(text: str) -> list[int]:
+        tok = getattr(getattr(model, "_chat", None), "literal", None) or getattr(model, "tokenizer", None)
+        if tok is None or not hasattr(tok, "encode"):
+            return []
+        enc = tok.encode(text, add_special_tokens=False)
+        return list(enc.ids) if hasattr(enc, "ids") else list(enc)
 
     def _collect(prompts: list[str], label: str) -> np.ndarray:
-        total_passes = len(prompts) * len(efforts)
+        total_passes = len(prompts) * len(probe_specs)
         acts = np.zeros((total_passes, n_layers, dim), dtype=np.float32)
         cursor = 0
-        for effort in efforts:
-            mode_tag = f"{label}:{'think' if effort else 'direct'}"
+        for tag, effort, suffix in probe_specs:
+            mode_tag = f"{label}:{tag}"
+            suffix_ids = _encode_suffix(suffix) if suffix else []
             for idx, text in enumerate(prompts):
                 ids, visual, _ = prepare_inputs(
                     model, text, None, effort, False
                 )
+                if suffix_ids:
+                    ids = list(ids) + suffix_ids
                 captured: dict[int, np.ndarray] = {}
                 orig_block = model._block
 

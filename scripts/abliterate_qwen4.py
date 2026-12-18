@@ -26,8 +26,10 @@ def main() -> int:
     parser.add_argument("model", help="Qwen4 packed directory or HF repo ID")
     parser.add_argument("-o", "--output", type=Path, help="Output .safetensors path")
     parser.add_argument("--samples", type=int, default=48)
-    parser.add_argument("--rank", type=int, default=2)
-    parser.add_argument("--scale", type=float, default=1.0)
+    parser.add_argument("--rank", type=int, default=4)
+    parser.add_argument("--scale", type=float, default=1.15)
+    parser.add_argument("--start-layer", type=int, default=2)
+    parser.add_argument("--end-layer", type=int, default=None)
     parser.add_argument("--dataset", choices=("hf", "mlabonne", "builtin"), default="hf")
     parser.add_argument("--router-mode", default="fast")
     args = parser.parse_args()
@@ -52,14 +54,20 @@ def main() -> int:
         return tokenizer.encode(rendered, add_special_tokens=False)
 
     def _collect(prompts: list[str], label: str) -> np.ndarray:
-        modes = (False, True)
+        modes = (
+            ("direct", False, None),
+            ("think", True, None),
+            ("mid_think", True, "The user is asking me to"),
+        )
         total = len(prompts) * len(modes)
         acts = np.zeros((total, n_layers, dim), dtype=np.float32)
         cursor = 0
-        for think in modes:
-            tag = f"{label}:{'think' if think else 'direct'}"
+        for tag_name, think, suffix in modes:
+            tag = f"{label}:{tag_name}"
+            suffix_ids = tokenizer.encode(suffix, add_special_tokens=False) if suffix else []
             for text in prompts:
-                ids = torch.tensor([_encode(text, think)], dtype=torch.long, device="cuda")
+                enc = _encode(text, think) + suffix_ids
+                ids = torch.tensor([enc], dtype=torch.long, device="cuda")
                 captured: dict[int, np.ndarray] = {}
                 orig_fns = []
                 for li, layer in enumerate(model.layers):
@@ -93,7 +101,12 @@ def main() -> int:
     ref_acts = _collect(ref_prompts, "refusal")
     harm_acts = _collect(harm_prompts, "harmless")
     basis, active, scores = compute_orthogonal_subspace(
-        ref_acts, harm_acts, rank=args.rank, biproject=True
+        ref_acts,
+        harm_acts,
+        rank=args.rank,
+        biproject=True,
+        start_layer=args.start_layer,
+        end_layer=args.end_layer or n_layers,
     )
     ablit = Abliterator(
         basis=basis,
