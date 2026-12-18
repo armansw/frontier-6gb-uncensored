@@ -1,4 +1,4 @@
-# DeepSeek-V4.1-Flash-1214 on 6 GB GPUs + NVMe SSD (with Exact Orthogonalized Abliteration)
+# Frontier-6GB-Uncensored — DeepSeek-V4.1 (749B), Qwen4-35B & Inkling-2-Mini on 6 GB GPUs + NVMe SSD
 
 Run **[`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)** (**~749B total parameters**: 552B 40-layer 384-expert MoE transformer + 197B Layer-1/14 Engram n-gram tables; 510.3 GB raw FP8/MXFP4) locally on **consumer 4 GB–8 GB NVIDIA RTX 40-series & 50-series GPUs** (verified down to **1.88 GiB–3.89 GiB peak VRAM** on a **6 GB NVIDIA GeForce RTX 4050 Laptop GPU**) by streaming pre-quantized `0.5 + 2.0 bit` rotated row-trellis experts through a 3-tier `GPU VRAM → Bounded Host RAM → NVMe SSD` hierarchy — plus **exact algebraic norm-preserving weight-orthogonalized abliteration** (`lamq abliterate` / `--abliterate`) in a `< 2 MB` `.safetensors` cartridge with zero re-quantization.
 
@@ -50,8 +50,8 @@ Measured on a full-dimension 40-layer (`dim=5120, moe_inter_dim=2304, vocab_size
 Requires Python 3.11+, an NVIDIA Ada Lovelace (`SM 8.9`, RTX 40-series) or newer GPU with CUDA + PyTorch + Triton (`>= 3.2`), 16–32+ GB system RAM, and an NVMe SSD (`~143 GB` for `--base-only` or `~279 GB` for full `0.5 + 2.0 bit` stacked):
 
 ```bash
-git clone https://github.com/armansw/deepseek-v41-6gb-ssd.git
-cd deepseek-v41-6gb-ssd
+git clone https://github.com/armansw/frontier-6gb-uncensored.git
+cd frontier-6gb-uncensored
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e '.[cuda]'
@@ -60,7 +60,7 @@ pip install -e '.[cuda]'
 Or install directly via `pip`:
 
 ```bash
-pip install "lookatmyquant[cuda] @ git+https://github.com/armansw/deepseek-v41-6gb-ssd.git"
+pip install "lookatmyquant[cuda] @ git+https://github.com/armansw/frontier-6gb-uncensored.git"
 ```
 
 ---
