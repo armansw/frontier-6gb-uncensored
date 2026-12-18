@@ -175,6 +175,9 @@ def stream_generate(
     tokens = model._stream_ids(
         ids, max_tokens, temperature, top_p, seed, verify_k, visual
     )
+    from .thermal import ThermalGuard
+
+    guard = ThermalGuard.from_env()
     try:
         for token in tokens:
             if first is None:
@@ -186,6 +189,8 @@ def stream_generate(
             chunk = decoder.step(chat.backend, token)
             if chunk:
                 yield chunk
+            if guard is not None:
+                guard.step()
     finally:
         tokens.close()
         end = perf_counter()
