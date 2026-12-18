@@ -1999,12 +1999,17 @@ class Qwen4DecoderLayer:
                 start_pos=start_pos, pos_t=pos_t, use_qsa_sparse=use_qsa_sparse,
                 record_hist=record_hist,
             )
+        ablit = getattr(self, "_abliterator", None)
+        if ablit is not None:
+            a_out = ablit.project_torch(a_out, self.layer_idx)
         combine = self._combine_native if self.native_mtp or torch.is_grad_enabled() else fused_hc_combine
         hidden_states = combine(hyper_in, a_out, inj)
 
         h_in, hyper_in, inj = self.mlp_hc(hidden_states)
         routes = getattr(cache, "automaton_routes", None)
         m_out = self.mlp(h_in) if routes is None else self.mlp(h_in, routes=routes)
+        if ablit is not None:
+            m_out = ablit.project_torch(m_out, self.layer_idx)
         return combine(hyper_in, m_out, inj)
 
     @staticmethod
@@ -2098,7 +2103,34 @@ class Qwen4CUDAModel:
                     load_resident(self)
             # Only fused layers avoid host routing during capture, for both whole and split packs.
             self._graph_safe_experts = all(layer.mlp._fast_moe for layer in self.layers)
+            self.abliterator = None
+            self._init_abliterator()
             self._close_files = weakref.finalize(self, opened.pop_all().close)
+
+    def _init_abliterator(self) -> None:
+        raw = os.getenv("LAMQ_ABLITERATE", "").strip()
+        if raw.lower() in ("0", "false", "off", "none"):
+            return
+        scale_env = os.getenv("LAMQ_ABLITERATE_SCALE", "").strip()
+        scale = float(scale_env) if scale_env else None
+        if raw and raw.lower() not in ("1", "true", "auto"):
+            target = Path(raw).expanduser()
+        else:
+            target = self.packed_dir / "abliteration.safetensors"
+            if not target.is_file():
+                if raw:
+                    raise FileNotFoundError(f"LAMQ_ABLITERATE set but missing {target}")
+                return
+        from deepseek_v41.abliterate import Abliterator
+
+        self.set_abliterator(Abliterator.load(target, scale=scale))
+
+    def set_abliterator(self, abliterator) -> None:
+        self.abliterator = abliterator
+        for layer in self.layers:
+            layer._abliterator = abliterator
+        for cache in list(self._caches):
+            cache._cg_map.clear()
 
     def _ensure_rope(self, needed: int) -> None:
         if needed <= self._rope_len:

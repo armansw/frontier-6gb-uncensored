@@ -79,6 +79,7 @@ REQUEST_TIMEOUT = 15
 UI_PAGE = Path(__file__).with_name("chat.html")
 UI_HEADERS = {
     "Content-Security-Policy": ("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+                                "frame-src 'self' blob: data:; "
                                 "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"),
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
@@ -1676,7 +1677,7 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
                 self._error(405, "OPTIONS is not supported")
 
         def _page(self) -> None:
-            body = page
+            body = UI_PAGE.read_bytes() if ui and UI_PAGE.is_file() else page
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -1707,6 +1708,8 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
             if not self._authorized():
                 return
             path = self.path.split("?")[0].rstrip("/")
+            is_search = path in ("/api/search", "/v1/web_search")
+            is_fs = loopback and path in ("/api/fs/list", "/api/fs/read", "/api/fs/write")
             utility = {"/apply-template": "render", "/tokenize": "tokenize"}.get(path)
             api_kind = {
                 "/v1/chat/completions": "chat",
@@ -1716,7 +1719,9 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
                 "/v1/responses": "responses",
                 "/responses": "responses",
             }.get(path)
-            if utility is not None:
+            if is_search or is_fs:
+                pass
+            elif utility is not None:
                 operation = getattr(engine, utility, None)
                 if operation is None:
                     self._error(404, "endpoint not found")
@@ -1754,6 +1759,51 @@ def make_handler(engine, model_id: str, *, api_key: str | None = None, loopback:
             except OSError:
                 return
             self._deadline.cancel()
+            if is_search:
+                try:
+                    from runtime_mlx.web_search import search_web
+                    data = search_web(
+                        str(req.get("query", "")),
+                        max_results=req.get("max_results", 5),
+                        fetch_pages=req.get("fetch_pages", 3),
+                    )
+                    self._json(200, data)
+                except Exception as exc:
+                    self._error(500, f"web search failed: {exc}")
+                return
+            if is_fs:
+                try:
+                    target = Path(str(req.get("path", "") or Path.home())).expanduser().resolve()
+                    if path == "/api/fs/list":
+                        if not target.is_dir():
+                            self._error(400, f"not a directory: {target}")
+                            return
+                        skip = {".git", "node_modules", ".venv", "__pycache__", ".cache", "dist", "build"}
+                        entries = []
+                        for child in sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
+                            if child.name in skip or (child.name.startswith(".") and child.name not in (".env.example",)):
+                                continue
+                            entries.append({"name": child.name, "path": str(child), "is_dir": child.is_dir()})
+                            if len(entries) >= 200:
+                                break
+                        self._json(200, {"path": str(target), "parent": str(target.parent), "entries": entries})
+                    elif path == "/api/fs/read":
+                        if not target.is_file():
+                            self._error(400, f"not a file: {target}")
+                            return
+                        data_bytes = target.read_bytes()[:65536]
+                        self._json(200, {"path": str(target), "name": target.name, "content": data_bytes.decode("utf-8", errors="replace")})
+                    elif path == "/api/fs/write":
+                        content = req.get("content")
+                        if not isinstance(content, str):
+                            self._error(400, "content must be a string")
+                            return
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_text(content, encoding="utf-8")
+                        self._json(200, {"path": str(target), "saved": True})
+                except Exception as exc:
+                    self._error(500, f"filesystem error: {exc}")
+                return
             # A browser tab may still hold the conversation for a different model served here earlier.
             if utility is None and self.headers.get("Origin") and req.get("model", model_id) != model_id:
                 self._error(409, "the served model has changed", "model_changed")

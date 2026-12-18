@@ -1005,6 +1005,12 @@ class _Loop:
 
     def after(self, i, slot, moe):
         self.h = self.model.layers[i].after_moe(self.h, moe, self.cache, slot)
+        ablit = getattr(self.model, "abliterator", None)
+        if ablit is not None:
+            self.h = ablit.project_torch(self.h, slot)
+        hook = getattr(self.model, "_visit_hook", None)
+        if hook is not None:
+            hook(slot, self.h)
 
     def final(self):
         m = self.model
@@ -1363,6 +1369,27 @@ class Inkling2StackedCUDA:
             for (i, slot, _), (j, _, _) in zip(self.schedule, self.schedule[1:]):
                 target = self.layers[j].moe
                 self.layers[i].moe.lookahead[slot] = (j, target.router, target.bias)
+        self.abliterator = None
+        self._visit_hook = None
+        self._init_abliterator(root)
+
+    def _init_abliterator(self, root: Path):
+        raw = os.getenv("LAMQ_ABLITERATE", "").strip()
+        if raw.lower() in ("0", "false", "off", "none"):
+            return
+        scale_env = os.getenv("LAMQ_ABLITERATE_SCALE", "").strip()
+        scale = float(scale_env) if scale_env else None
+        if raw and raw.lower() not in ("1", "true", "auto"):
+            target = Path(raw).expanduser()
+        else:
+            target = Path(root) / "abliteration.safetensors"
+            if not target.is_file():
+                if raw:
+                    raise FileNotFoundError(f"LAMQ_ABLITERATE set but missing {target}")
+                return
+        from deepseek_v41.abliterate import Abliterator
+
+        self.abliterator = Abliterator.load(target, scale=scale)
 
     def set_gate(self, kind, value=0):
         if (
