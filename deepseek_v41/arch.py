@@ -549,8 +549,12 @@ class DeepSeekCore:
         w = self._linear(name + ".weights_proj", x) * (
             c.index_head_dim**-0.5 * c.index_n_heads**-0.5
         )
-        dots = o.dot(o.float(q), o.float(shared["keys"][:, None, :, :]))
-        scores = o.sum(o.clip(o.cast(dots, x.dtype), 0, None) * w[..., None], 2)
+        if getattr(self, "long_context", False) and end > 16384:
+            from runtime_cuda.deepseek_v41.long_context import tiled_scores
+            scores = tiled_scores(o, q, shared["keys"], w, x.dtype)
+        else:
+            dots = o.dot(o.float(q), o.float(shared["keys"][:, None, :, :]))
+            scores = o.sum(o.clip(o.cast(dots, x.dtype), 0, None) * w[..., None], 2)
         lens = ((o.arange(x.shape[1]) + pos + 1) // ratio)[:, None]
         if self._verify_tail is not None and o.multi_device and x.device.type == "cpu":
             return self._prefix_index_cpu(scores, lens, i, shared)
@@ -588,6 +592,9 @@ class DeepSeekCore:
         # Decompress only selected rows, never the whole long-context cache.
         key = shared["kv"]
         at = o.arange(len(x))[:, None, None], o.clip(idx, 0, None)
+        if getattr(self, "mapped_kv", False):
+            from runtime_cuda.deepseek_v41.long_context import staged_attention
+            return staged_attention(self.cache, key, idx, o.device, self.kv_dtype == "fp4")
         source_data = self.cache[key].data
         if o.triton and source_data.device == o.device:
             scales = (

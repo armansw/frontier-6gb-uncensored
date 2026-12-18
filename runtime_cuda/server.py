@@ -25,6 +25,8 @@ from .cli import automaton_options, cuda_open_kwargs
 
 
 class Engine:
+    local_chat_bytes = 12 << 20
+
     def __init__(self, args):
         self.args = args
         self.lock = threading.Lock()
@@ -150,6 +152,17 @@ class Engine:
         images = [] if getattr(self, "is_qwen4", False) else None
         rendered, tool_names, hard_no_thinking, effort = self._render(req, generation=True, images=images)
         ids = self.tokenize(rendered)
+        compacted = 0
+        if (req.get("violet_compact") is True and len(ids) > self.args.context * .9
+                and not images and not tool_names and not getattr(self, "bounded", False)
+                and all(isinstance(m.get("content"), str) for m in req["messages"])):
+            from deepseek_v41.server import compact_chat
+            def encode(ms):
+                text = self._render(dict(req, messages=ms), generation=True)[0]
+                return self.tokenize(text), text
+            (ids, rendered), compacted = compact_chat(
+                req["messages"], encode, self.args.context - self.args.max_tokens
+            )
         query_options = {}
         if getattr(self, "bounded", False):
             def encode_probe(messages):
@@ -185,6 +198,7 @@ class Engine:
         seed = _number(req, "seed", getattr(self.args, "seed", None), low=-(1 << 63), high=(1 << 64) - 1, integer=True)
         return {
             **query_options,
+            "compacted": compacted,
             "ids": ids, "max_tokens": min(limit, remaining), "temperature": temperature, "seed": seed,
             "top_p": top_p, "top_k": top_k,
             "blocked_token": self.ids.get("thinking") if hard_no_thinking else None,
@@ -211,11 +225,13 @@ class Engine:
             "seed": job["seed"],
             "top_p": job.get("top_p", 1.0), "top_k": job.get("top_k", 0),
         }
+        if self.is_qwen4 and len(ids) > 32768:
+            stream_kw["drafter"] = None
         if automaton_options(self.args):
             stream_kw.update(**automaton_options(self.args, tokenizer=self.tokenizer), stats_out=stats,
                              tools_enabled=bool(job["tool_names"]),
                              thinking=None if self.is_inkling else job["starts_in_think"])
-        if self.prompt_cache is not None and job.get("use_cache", True):
+        if self.prompt_cache is not None and job.get("use_cache", True) and len(ids) <= 32768:
             stream_kw["prompt_cache"] = self.prompt_cache
             stream_kw["stats_out"] = stats
         if self.supports_prefill_chunk:
@@ -249,6 +265,7 @@ class Engine:
         cached = int(stats.get("prompt_cached_tokens", 0) or 0)
         return {"prompt_tokens": len(ids), "completion_tokens": count, "total_tokens": len(ids) + count,
                 "prompt_tokens_details": {"cached_tokens": cached},
+                **({"compacted_turns": job["compacted"]} if job.get("compacted") else {}),
                 **({"automaton": stats["automaton"]} if "automaton" in stats else {})}, finish
 
     def warmup(self):

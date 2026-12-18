@@ -22,7 +22,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parent.parent
-VENV_LAMQ = (ROOT / ".venv/bin/lamq") if (ROOT / ".venv/bin/lamq").is_file() else (Path(sys.executable).parent / "lamq")
+VENV_LAMQ = ROOT / ".venv/bin/lamq"
 CHAT_HTML = ROOT / "runtime_mlx/chat.html"
 BACKEND_PORT = 8089
 
@@ -66,17 +66,22 @@ def _model_specs() -> list[dict]:
                 "--device",
                 "cuda",
                 "--memory-preset",
-                "3.4gb",
+                "1.6gb",
+                "--global-kv", "k2v1",
                 "--cpu-cache-mb",
                 "6144",
+                "--context", "500000",
                 "--prompt-cache",
                 "2",
                 "--prefill-chunk",
-                "512",
+                "256",
                 "--port",
                 str(BACKEND_PORT),
             ],
-            "env": {"LAMQ_ABLITERATE": "1"},
+            "env": {
+                "LAMQ_ABLITERATE": "1",
+                "LAMQ_ABLITERATE_SCALE": "1.15",
+            },
         },
         {
             "id": "qwen4-35b",
@@ -94,17 +99,20 @@ def _model_specs() -> list[dict]:
                 "--device",
                 "cuda",
                 "--mtp",
+                "--prefill-chunk", "128",
                 "--router-mode",
-                "fast",
+                "stock",
                 "--no-warmup",
+                "--context", "500000",
                 "--prompt-cache",
                 "2",
                 "--port",
                 str(BACKEND_PORT),
             ],
             "env": {
-                "LAMQ_QWEN4_PINNED_EXPERT_MB": "12288",
+                "LAMQ_QWEN4_PINNED_EXPERT_MB": "6144",
                 "LAMQ_ABLITERATE": "1",
+                "LAMQ_ABLITERATE_SCALE": "1.15",
             },
         },
         {
@@ -136,7 +144,7 @@ def _model_specs() -> list[dict]:
                         "rtr2",
                         "--no-offload-head",
                         "--spine-gpu-layers",
-                        "20",
+                        "10",
                     ]
                     if ds_has_dspark
                     else []
@@ -144,8 +152,10 @@ def _model_specs() -> list[dict]:
                 "--router-mode",
                 "stock",
                 "--cpu-cache-mb",
-                "12288" if ds_has_dspark else "16384",
+                "4096",
+                "--context", "1048576",
                 "--abliterate",
+                "--abliterate-scale", "1.15",
                 "--port",
                 str(BACKEND_PORT),
             ],
@@ -156,12 +166,12 @@ def _model_specs() -> list[dict]:
             "name": "DeepSeek-V4.1-Flash (Turbo)",
             "short": "DeepSeek V4.1 Turbo",
             "subtitle": (
-                "Fastest 749B · fast 2b router + DSpark k=3 + fused MoE"
+                "749B · lossless stock routing + DSpark k=3 + 10 GB cache · 1M context"
                 if ds_has_dspark
-                else "Fast 749B MoE + Engram · fast 2b router"
+                else "749B MoE + Engram · stock routing"
             ),
             "badge": "Turbo",
-            "vram": "4.5 GB" if ds_has_dspark else "4.8 GB",
+            "vram": "4.6 GB" if ds_has_dspark else "4.8 GB",
             "ready": ds_ready,
             "abliterated": bool((ds_dir / "abliteration.safetensors").is_file()),
             "cmd": [
@@ -180,16 +190,20 @@ def _model_specs() -> list[dict]:
                         "rtr2",
                         "--no-offload-head",
                         "--spine-gpu-layers",
-                        "20",
+                        "14",
                     ]
                     if ds_has_dspark
                     else []
                 ),
                 "--router-mode",
-                "fast",
+                "stock",
                 "--cpu-cache-mb",
-                "12288" if ds_has_dspark else "16384",
+                "10240",
+                "--context",
+                "1048576",
                 "--abliterate",
+                "--abliterate-scale",
+                "1.15",
                 "--port",
                 str(BACKEND_PORT),
             ],
@@ -314,6 +328,120 @@ class BackendManager:
 MANAGER = BackendManager()
 
 
+class Reply:
+    """Own one SSE connection independently of any browser tab."""
+    def __init__(self):
+        self.cv = threading.Condition()
+        self.parts = []
+        self.done = self.cancelled = False
+        self.status = None
+        self.mime = "application/json"
+        self.finished = 0
+        self.sock = None
+
+    def receive(self, body, headers):
+        conn = http.client.HTTPConnection("127.0.0.1", BACKEND_PORT, timeout=600)
+        try:
+            conn.request("POST", "/v1/chat/completions", body, headers)
+            self.sock = conn.sock
+            with conn.getresponse() as resp:
+                with self.cv:
+                    self.mime = resp.getheader("Content-Type", self.mime)
+                    self.status = resp.status
+                    self.cv.notify_all()
+                size = 0
+                while not self.cancelled:
+                    part = resp.read1(16384)
+                    if not part:
+                        break
+                    size += len(part)
+                    if size > 16 << 20:
+                        break
+                    with self.cv:
+                        self.parts.append(part)
+                        self.cv.notify_all()
+        except Exception as exc:
+            with self.cv:
+                if self.status is None:
+                    self.status = 503
+                    self.parts.append(json.dumps({"error":{"message":str(exc)}}).encode())
+        finally:
+            conn.close()
+            with self.cv:
+                self.done = True
+                self.finished = time.monotonic()
+                self.cv.notify_all()
+
+    def replay(self, handler):
+        with self.cv:
+            self.cv.wait_for(lambda: self.status or self.done)
+        handler.close_connection = True
+        handler.send_response(self.status or 503)
+        handler.send_header("Content-Type", self.mime)
+        handler.send_header("Cache-Control", "no-store")
+        handler.send_header("Connection", "close")
+        handler.end_headers()
+        n = 0
+        while True:
+            with self.cv:
+                self.cv.wait_for(lambda: n < len(self.parts) or self.done)
+                if n == len(self.parts):
+                    return
+                batch = self.parts[n:]
+                n += len(batch)
+            handler.wfile.write(b"".join(batch))
+            handler.wfile.flush()
+
+
+replies = {}
+reply_lock = threading.RLock()
+forwarding = 0
+
+def model_busy():
+    with reply_lock:
+        return bool(forwarding or any(not job.done for job in replies.values()))
+
+
+def violet_stream(handler, key, body, headers):
+    import uuid
+    try:
+        if str(uuid.UUID(key)) != key:
+            raise ValueError
+    except ValueError:
+        return handler._send_json(400, {"error":{"message":"Invalid reply identifier"}})
+    action = handler.headers.get("X-Violet-Action", "start")
+    with reply_lock:
+        now = time.monotonic()
+        for name, item in list(replies.items()):
+            if item.done and now-item.finished > 3600:
+                replies.pop(name)
+        job = replies.get(key)
+        if job is None and action == "start":
+            if MANAGER.switching or model_busy():
+                return handler._send_json(409, {"error":{"message":"Model is busy. Wait for the current reply."}})
+            while len(replies) >= 12:
+                old = next((k for k,v in replies.items() if v.done), None)
+                if old is None:
+                    return handler._send_json(429, {"error":{"message":"Too many active replies"}})
+                del replies[old]
+            job = replies[key] = Reply()
+            threading.Thread(target=job.receive, args=(body, headers), daemon=True).start()
+    if job is None:
+        return handler._send_json(410, {"error":{"message":"Reply unavailable. Your message is saved. Use Regenerate to retry."}})
+    if action == "stop":
+        job.cancelled = True
+        try:
+            if job.sock:
+                job.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        return handler._send_json(200, {"ok":True})
+    try:
+        job.replay(handler)
+    except (BrokenPipeError, ConnectionResetError):
+        pass
+
+
 class HubHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -350,6 +478,10 @@ class HubHandler(BaseHTTPRequestHandler):
             for k, v in self.headers.items()
             if k.lower() not in strip_headers and not k.lower().startswith("sec-fetch-")
         }
+        key = self.headers.get("X-Violet-Stream")
+        if key and method == "POST" and self.path == "/v1/chat/completions":
+            return violet_stream(self, key, body, fwd_headers)
+        sent = False
         try:
             conn.request(method, self.path, body=body, headers=fwd_headers)
             resp = conn.getresponse()
@@ -359,15 +491,21 @@ class HubHandler(BaseHTTPRequestHandler):
                     self.send_header(k, v)
             self.send_header("Connection", "close")
             self.end_headers()
+            sent = True
+            self.close_connection = True
             while True:
-                chunk = resp.read(4096)
+                # Forward each available SSE event, including prefill heartbeats.
+                chunk = resp.read1(4096)
                 if not chunk:
                     break
                 self.wfile.write(chunk)
                 self.wfile.flush()
         except Exception as exc:
-            self._send_json(503, {"error": {"message": f"Backend unavailable: {exc}"}})
+            if not sent:
+                self._send_json(503, {"error": {"message": f"Backend unavailable: {exc}"}})
         finally:
+            if sent:
+                resp.close()
             conn.close()
 
     def do_GET(self):
@@ -393,6 +531,7 @@ class HubHandler(BaseHTTPRequestHandler):
                 200,
                 {
                     "active": MANAGER.active_id,
+                    "busy": model_busy(),
                     "target": MANAGER.target_id,
                     "switching": MANAGER.switching,
                     "phase": MANAGER.phase,
@@ -413,10 +552,27 @@ class HubHandler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(length) or b"{}")
             model_id = payload.get("model_id", "")
             try:
-                res = MANAGER.switch_async(model_id)
+                with reply_lock:
+                    if model_busy():
+                        return self._send_json(409, {"error":"A reply is still running."})
+                    res = MANAGER.switch_async(model_id)
                 self._send_json(202, res)
             except Exception as exc:
                 self._send_json(400, {"error": str(exc)})
+            return
+        global forwarding
+        if path == "/v1/chat/completions" and not self.headers.get("X-Violet-Stream"):
+            with reply_lock:
+                want = self.headers.get("X-Violet-Model")
+                if MANAGER.switching or model_busy() or (want and want != MANAGER.active_id):
+                    self.close_connection = True
+                    return self._send_json(409, {"error":{"message":"VIOLET busy or selected model changed."}})
+                forwarding += 1
+            try:
+                self._proxy("POST")
+            finally:
+                with reply_lock:
+                    forwarding -= 1
             return
         self._proxy("POST")
 

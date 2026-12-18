@@ -210,11 +210,9 @@ def compute_orthogonal_subspace(
         raise ValueError(f"rank must be in [1, {min(16, dim)}]")
 
     if start_layer is None:
-        start_layer = max(1, int(round(n_layers * 0.10))) if n_layers >= 8 else 0
+        start_layer = max(1, int(round(n_layers * 0.05))) if n_layers >= 8 else 0
     if end_layer is None:
-        end_layer = (
-            min(n_layers, int(round(n_layers * 0.92))) if n_layers >= 8 else n_layers
-        )
+        end_layer = n_layers
     if not (0 <= start_layer <= end_layer <= n_layers):
         raise ValueError(f"Invalid layer range [{start_layer}, {end_layer}) for {n_layers} layers")
 
@@ -369,7 +367,16 @@ class Abliterator:
         vf = v.float()
         # vf: [..., D], r: [K, D] -> coeff: [..., K] -> proj: [..., D]
         coeff = torch.matmul(vf, r.T)
-        out = vf - float(self.scale) * torch.matmul(coeff, r)
+        sc = float(self.scale)
+        if sc <= 1.0:
+            out = vf - sc * torch.matmul(coeff, r)
+        else:
+            # Full orthogonalization across all refusal subspace dimensions,
+            # plus signed positive-only anti-refusal push along r[0] (mu_ref - mu_harm)
+            # so benign/harmless activations (coeff[..., 0] <= 0) suffer zero extra push.
+            out = vf - torch.matmul(coeff, r)
+            pos_refusal = coeff[..., :1].clamp_min(0.0)
+            out = out - (sc - 1.0) * (pos_refusal * r[:1, :])
         if self.norm_preserve:
             orig_norm = torch.linalg.vector_norm(vf, dim=-1, keepdim=True)
             new_norm = torch.linalg.vector_norm(out, dim=-1, keepdim=True).clamp_min(
@@ -391,7 +398,13 @@ class Abliterator:
             self._device_cache[key] = r
         vf = ops.float(v)
         coeff = ops.dot(vf, r)
-        out = vf - float(self.scale) * (coeff @ r)
+        sc = float(self.scale)
+        if sc <= 1.0:
+            out = vf - sc * (coeff @ r)
+        else:
+            out = vf - (coeff @ r)
+            pos_refusal = ops.xp.maximum(coeff[..., :1], 0.0)
+            out = out - (sc - 1.0) * (pos_refusal * r[:1, :])
         if self.norm_preserve:
             orig_norm = ops.xp.sqrt(ops.sum(vf * vf, -1, True) + 1.0e-16)
             new_norm = ops.xp.sqrt(ops.sum(out * out, -1, True) + 1.0e-16)

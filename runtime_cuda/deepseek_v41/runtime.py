@@ -845,7 +845,8 @@ class CUDARuntime(shared.BundleRuntime, arch.DeepSeekV41Model):
         self.preset = preset
         self.tokenizer = tokenizer
         self.has_drafter = bool(load_dspark and m.get("dspark_path"))
-        self.cuda_graph = cuda_graph and self.ops.triton
+        self.long_context = bool(self._spine_offloader is not None and c.max_seq_len > 32768 and self.ops.triton)
+        self.cuda_graph = cuda_graph and self.ops.triton and not self.long_context
         bank.dtype, bank.reproducible = dtype, reproducible
         if fused_draft and load_dspark and m.get("dspark_path"):
             self.attach_dspark(root / m["dspark_path"], m.get("dspark_packed", False))
@@ -887,7 +888,17 @@ class CUDARuntime(shared.BundleRuntime, arch.DeepSeekV41Model):
             self._decode_engine.close(discard=discard)
             self._decode_engine = None
 
+    def _append(self, key, start, vals):
+        if getattr(self, "mapped_kv", False) and ".compressed" in key:
+            from .long_context import MappedRows
+            if key not in self.cache:
+                self.cache[key] = MappedRows(vals, self.config.max_seq_len)
+            self.cache[key].append(start, vals)
+            return
+        super()._append(key, start, vals)
+
     def reset_cache(self):
+        self._prefix = None
         self._release_decode(discard=True)
         super().reset_cache()
 
@@ -901,8 +912,16 @@ class CUDARuntime(shared.BundleRuntime, arch.DeepSeekV41Model):
 
     @torch.inference_mode()
     def _stream_ids(self, ids, count, temperature, top_p, seed, verify_k, visual):
+        if getattr(self, "long_context", False) and not visual and len(ids) > 1024:
+            yield from self._long_stream(ids, count, temperature, top_p, seed, verify_k)
+            return
+        self.mapped_kv = False
+        self._prefix = None
         spec = (
             self.has_drafter
+            # DSpark projects the entire prompt on GPU in one pass. Keep
+            # long offloaded prompts on the bounded regular prefill path.
+            and (self._spine_offloader is None or len(ids) <= 1024)
             and count > 2
             and len(ids) + count + self.config.dspark_block_size
             < self.config.max_seq_len
@@ -911,9 +930,9 @@ class CUDARuntime(shared.BundleRuntime, arch.DeepSeekV41Model):
             if (
                 self._spine_offloader is not None
                 and not visual
-                and len(ids) > 64
+                and len(ids) > 256
             ):
-                chunk = 64
+                chunk = 256
                 hiddens = []
                 ids_2d = self.ops.host_ids(ids)
                 if ids_2d.ndim == 1:
@@ -927,11 +946,13 @@ class CUDARuntime(shared.BundleRuntime, arch.DeepSeekV41Model):
                     if h_chunk is not None:
                         hiddens.append(h_chunk.cpu())
                     del h_chunk
+                    torch.cuda.empty_cache()
                 hidden = torch.cat(hiddens, dim=1) if hiddens else None
             else:
                 logits, hidden = self(ids, return_hidden=True, **visual)
         else:
-            logits, hidden = self.prefill(ids, **visual), None
+            chunk = 64 if self._spine_offloader is not None else 128
+            logits, hidden = self.prefill(ids, chunk_size=chunk, **visual), None
         yield from self._generate_prefilled(
             logits,
             hidden,
@@ -941,6 +962,41 @@ class CUDARuntime(shared.BundleRuntime, arch.DeepSeekV41Model):
             seed,
             verify_k=min(verify_k, self.config.dspark_block_size),
         )
+
+    def _long_stream(self, ids, count, temperature, top_p, seed, verify_k):
+        # Reuse only an exact token prefix of the live cache. Never rewind
+        # convolution state, sliding windows or the Engram hash history.
+        from time import perf_counter
+        prefix = getattr(self, "_prefix", None)
+        start = 0
+        if (prefix and len(prefix) == self.position and len(ids) > len(prefix)
+                and ids[:len(prefix)] == prefix and self.mapped_kv == (len(ids) > 32768)):
+            start = len(prefix)
+        self._prefix = None
+        self.mapped_kv = len(ids) > 32768
+        self.cached_tokens = start
+        begin = perf_counter()
+        for pos in range(start, len(ids), 64):
+            check = getattr(self, "_check_client", None)
+            if check:
+                check()
+            logits = self([ids[pos:pos+64]], pos)
+            self.sync(logits)
+            if pos and pos % 4096 < 64:
+                print(f"DeepSeek prefill {self.position}/{len(ids)}", flush=True)
+        self._prefill = (len(ids)-start) / (perf_counter()-begin)
+        self._duration = self._decode = 0
+        complete = list(ids)
+        for token in self._generate_prefilled(logits, None, count, temperature, top_p, seed,
+                                              verify_k=verify_k):
+            # Last sampled token has not yet passed through the network.
+            if self.position == len(complete):
+                self._prefix = complete
+            yield token
+            self._prefix = None
+            complete.append(token)
+        if self.position == len(complete)-1:
+            self._prefix = complete[:-1]
 
     def _spec_engine(self, start, verify_k, strict_parity):
         from .cuda_graph import FastSpecEngine
