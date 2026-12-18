@@ -80,7 +80,23 @@
     color: var(--ink);
     font: 15px/1.5 var(--sans);
     -webkit-font-smoothing: antialiased;
+    color-scheme: dark;
   }
+  :root:not([data-theme="dark"]) { color-scheme: light; }
+  /* Production custom scrollbars (no bright white OS scrollbars) */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(168, 85, 247, 0.28) transparent;
+  }
+  *::-webkit-scrollbar { width: 6px; height: 6px; }
+  *::-webkit-scrollbar-track { background: transparent; }
+  *::-webkit-scrollbar-thumb {
+    background: rgba(168, 85, 247, 0.24);
+    border-radius: 999px;
+  }
+  *::-webkit-scrollbar-thumb:hover { background: rgba(168, 85, 247, 0.48); }
+  *::-webkit-scrollbar-corner { background: transparent; }
+  input[type="search"]::-webkit-search-cancel-button { -webkit-appearance: none; }
   button, input, select, textarea { font: inherit; color: inherit; }
   button { cursor: pointer; border: 0; background: none; }
   button:disabled { cursor: default; opacity: 0.45; }
@@ -341,57 +357,114 @@
   }
   @keyframes spin { to { transform: rotate(360deg); } }
 
-  /* Claude-Style Floating Model Picker */
+  /* Claude-Style Floating Popovers (Model, Thinking, Web Search) */
+  @keyframes popIn {
+    from { opacity: 0; transform: translateY(4px) scale(0.985); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+  }
+  .composer-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 30px;
+    padding: 0 10px;
+    border-radius: 9px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--ink-soft);
+    font-size: 12.5px;
+    font-weight: 500;
+    white-space: nowrap;
+    transition: background 0.14s, border-color 0.14s, color 0.14s;
+  }
+  .composer-pill:hover:not(:disabled) {
+    background: var(--surface-hover);
+    color: var(--ink);
+  }
+  .composer-pill[aria-expanded="true"] {
+    background: var(--surface-hover);
+    border-color: var(--border-strong);
+    color: var(--ink);
+  }
+  .composer-pill.is-active {
+    background: var(--accent-soft);
+    border-color: rgba(168, 85, 247, 0.32);
+    color: var(--accent);
+  }
+  .composer-pill.is-active:hover:not(:disabled) {
+    background: rgba(168, 85, 247, 0.22);
+    color: var(--ink);
+  }
+  .composer-pill .mp-chev {
+    color: var(--muted);
+    opacity: 0.85;
+    transition: transform 0.15s ease;
+    flex-shrink: 0;
+  }
+  .composer-pill[aria-expanded="true"] .mp-chev {
+    transform: rotate(180deg);
+  }
   .model-picker-btn {
     display: inline-flex;
     align-items: center;
     gap: 7px;
-    padding: 5px 11px;
-    border-radius: 9px;
-    border: 1px solid var(--border);
-    background: var(--bg);
+    height: 32px;
+    padding: 0 11px;
+    border-radius: 10px;
+    border: 1px solid transparent;
+    background: transparent;
     color: var(--ink);
-    font-size: 12.5px;
+    font-size: 13px;
     font-weight: 500;
-    transition: border-color 0.15s, background 0.15s;
+    white-space: nowrap;
+    transition: border-color 0.14s, background 0.14s;
   }
-  .model-picker-btn:hover {
-    border-color: var(--accent);
+  .model-picker-btn:hover:not(:disabled) {
     background: var(--surface-hover);
+    border-color: var(--border);
+  }
+  .model-picker-btn[aria-expanded="true"] {
+    background: var(--surface-hover);
+    border-color: var(--border-strong);
   }
   .model-picker-btn .mp-dot {
     width: 7px;
     height: 7px;
     border-radius: 50%;
     background: var(--accent);
+    box-shadow: 0 0 8px rgba(168, 85, 247, 0.65);
     flex-shrink: 0;
   }
   .model-picker-btn .mp-chev {
     color: var(--muted);
-    transition: transform 0.15s;
+    transition: transform 0.15s ease;
   }
   .model-picker-btn[aria-expanded="true"] .mp-chev {
     transform: rotate(180deg);
   }
-  .model-popover {
+  .model-popover, .menu-popover {
     position: fixed;
-    z-index: 90;
-    width: min(350px, calc(100vw - 24px));
+    z-index: 95;
+    width: min(416px, calc(100vw - 24px));
     background: var(--surface);
     border: 1px solid var(--border-strong);
     border-radius: 14px;
-    box-shadow: var(--shadow);
+    box-shadow: var(--shadow), 0 0 0 1px rgba(168, 85, 247, 0.08);
     padding: 6px;
     display: flex;
     flex-direction: column;
-    gap: 3px;
+    gap: 2px;
+    animation: popIn 0.13s ease-out;
+  }
+  .menu-popover {
+    width: min(290px, calc(100vw - 24px));
   }
   .model-pop-head {
-    padding: 6px 10px 4px;
+    padding: 6px 10px 5px;
     font-size: 11px;
     font-weight: 600;
     text-transform: uppercase;
-    letter-spacing: 0.05em;
+    letter-spacing: 0.06em;
     color: var(--muted);
     display: flex;
     align-items: center;
@@ -414,16 +487,16 @@
   }
   .model-option.active {
     background: var(--accent-soft);
-    border-color: rgba(168, 85, 247, 0.38);
+    border-color: rgba(168, 85, 247, 0.32);
   }
   .model-option-main {
     min-width: 0;
     display: flex;
     flex-direction: column;
-    gap: 3px;
+    gap: 2px;
   }
   .model-option-title {
-    font-size: 13.5px;
+    font-size: 13px;
     font-weight: 600;
     color: var(--ink);
     display: flex;
@@ -432,12 +505,12 @@
     flex-wrap: wrap;
   }
   .model-option-sub {
-    font-size: 12px;
+    font-size: 11.5px;
     color: var(--muted);
     line-height: 1.35;
   }
   .model-tag {
-    font-size: 10.5px;
+    font-size: 10px;
     font-weight: 500;
     padding: 1px 6px;
     border-radius: 5px;
@@ -457,6 +530,54 @@
     flex-shrink: 0;
     padding-top: 2px;
   }
+  /* Inline thread rename input & sidebar search */
+  .sb-search-wrap {
+    position: relative;
+    margin: 4px 12px 6px;
+  }
+  .sb-search-wrap svg {
+    position: absolute;
+    left: 10px;
+    top: 50%;
+    transform: translateY(-50%);
+    color: var(--muted);
+    pointer-events: none;
+  }
+  .sb-search-wrap .sb-search {
+    margin: 0;
+    padding-left: 30px;
+  }
+  .thread-rename-input {
+    flex: 1;
+    min-width: 0;
+    padding: 2px 6px;
+    border-radius: 6px;
+    border: 1px solid var(--accent);
+    background: var(--bg);
+    color: var(--ink);
+    font-size: 13px;
+    outline: none;
+  }
+  .thread-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+  .thread-edit {
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--muted);
+    opacity: 0;
+    transition: opacity 0.12s, background 0.12s, color 0.12s;
+  }
+  .thread-item:hover .thread-edit,
+  .thread-item.active .thread-edit { opacity: 0.7; }
+  .thread-edit:hover { opacity: 1 !important; background: var(--surface-hover); color: var(--ink); }
 
   /* Connection / Auth Gate */
   .gate-banner {
@@ -861,9 +982,9 @@
     50% { opacity: 1; transform: scale(1.1); }
   }
 
-  /* Bottom Composer */
+  /* Bottom Composer (Claude Desktop layout) */
   .composer-wrap {
-    padding: 8px 16px 18px;
+    padding: 6px 16px 20px;
     flex-shrink: 0;
   }
   .composer {
@@ -873,13 +994,16 @@
     border: 1px solid var(--border);
     border-radius: 20px;
     box-shadow: var(--shadow);
-    padding: 12px 14px 10px;
+    padding: 14px 16px 10px;
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    transition: border-color 0.15s;
+    gap: 10px;
+    transition: border-color 0.16s, box-shadow 0.16s;
   }
-  .composer:focus-within { border-color: var(--border-strong); }
+  .composer:focus-within {
+    border-color: rgba(168, 85, 247, 0.52);
+    box-shadow: var(--shadow), 0 0 0 3px rgba(168, 85, 247, 0.12);
+  }
   .composer textarea {
     width: 100%;
     border: 0;
@@ -888,8 +1012,8 @@
     outline: none;
     font-size: 15px;
     line-height: 1.5;
-    max-height: 180px;
-    min-height: 24px;
+    max-height: 200px;
+    min-height: 26px;
     color: var(--ink);
   }
   .composer textarea::placeholder { color: var(--muted); }
@@ -898,12 +1022,19 @@
     align-items: center;
     justify-content: space-between;
     gap: 10px;
+    flex-wrap: wrap;
   }
   .composer-opts {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 4px;
     flex-wrap: wrap;
+  }
+  .composer-right {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-left: auto;
   }
   .opt-pill {
     display: inline-flex;
@@ -1372,7 +1503,10 @@
     </nav>
 
     <div id="chatSidebarSection" style="display:flex;flex-direction:column;flex:1;min-height:0;">
-      <input class="sb-search" id="sessionSearch" type="search" placeholder="Search sessions…" aria-label="Search sessions">
+      <div class="sb-search-wrap">
+        <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
+        <input class="sb-search" id="sessionSearch" type="search" placeholder="Search sessions…" aria-label="Search sessions">
+      </div>
       <div class="sb-section-label" id="sessionListLabel">Recents</div>
       <div class="thread-list" id="threadList"></div>
     </div>
@@ -1460,30 +1594,26 @@
       <div class="error-banner" id="errorBanner" hidden></div>
       <div class="ctx-bar" id="ctxBar" hidden></div>
       <form class="composer" id="composerForm">
-        <textarea id="input" rows="1" placeholder="Message Violet… (Enter to send, Shift+Enter for new line)"></textarea>
+        <textarea id="input" rows="1" placeholder="Message Violet…"></textarea>
         <div class="composer-bar">
           <div class="composer-opts">
+            <button class="composer-pill" id="effortPickerBtn" type="button" aria-haspopup="listbox" aria-expanded="false" title="Extended thinking depth">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 2a7 7 0 0 0-4 12.7V17a2 2 0 0 0 2 2h4a2 2 0 0 0 2-2v-2.3A7 7 0 0 0 12 2z"/><path d="M9.5 22h5"/></svg>
+              <span id="effortPickerLabel">Thinking: Auto</span>
+              <svg class="mp-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M6 9l6 6 6-6"/></svg>
+            </button>
+            <button class="composer-pill is-active" id="webToggle" type="button" aria-haspopup="listbox" aria-expanded="false" aria-pressed="true" title="Web search mode">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+              <span id="webToggleLabel">Web: Auto</span>
+              <svg class="mp-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M6 9l6 6 6-6"/></svg>
+            </button>
+          </div>
+          <div class="composer-right">
             <button class="model-picker-btn" id="modelPickerBtn" type="button" hidden aria-haspopup="listbox" aria-expanded="false" title="Switch active local model">
               <span class="mp-dot"></span>
               <span id="modelPickerLabel">Model</span>
               <svg class="mp-chev" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M6 9l6 6 6-6"/></svg>
             </button>
-            <label class="opt-pill" title="Reasoning effort">
-              <span>Thinking</span>
-              <select id="effort">
-                <option value="">Auto</option>
-                <option value="none">Off</option>
-                <option value="low">Low</option>
-                <option value="medium">Medium</option>
-                <option value="high">High</option>
-              </select>
-            </label>
-            <button class="web-toggle" id="webToggle" type="button" aria-pressed="true" title="Web search mode: Auto (searches only when needed), On (always), Off (offline)">
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
-              <span id="webToggleLabel">Web: Auto</span>
-            </button>
-          </div>
-          <div style="display:flex;align-items:center;gap:8px;">
             <button class="send-btn" id="sendBtn" type="submit" aria-label="Send message" disabled>
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
             </button>
@@ -1532,6 +1662,22 @@
     <span>6 GB GPU</span>
   </div>
   <div id="modelPopoverList"></div>
+</div>
+
+<div class="menu-popover" id="effortPopover" role="listbox" aria-label="Thinking depth" hidden>
+  <div class="model-pop-head">
+    <span>Extended Thinking</span>
+    <span>Reasoning</span>
+  </div>
+  <div id="effortPopoverList"></div>
+</div>
+
+<div class="menu-popover" id="webPopover" role="listbox" aria-label="Web search mode" hidden>
+  <div class="model-pop-head">
+    <span>Web Search</span>
+    <span>Live Sources</span>
+  </div>
+  <div id="webPopoverList"></div>
 </div>
 
 <script>
@@ -2364,23 +2510,57 @@ function renderSidebar() {
     title.className = "thread-title";
     title.textContent = t.title || (mode === "code" ? "New code session" : "New chat");
     title.title = "Double-click to rename";
-    title.addEventListener("dblclick", (e) => {
-      e.stopPropagation();
-      const next = prompt("Rename session:", t.title || "");
-      if (next && next.trim()) {
-        t.title = next.trim().slice(0, 80);
-        saveThreads();
+
+    const startInlineRename = (ev) => {
+      ev.stopPropagation();
+      const inp = document.createElement("input");
+      inp.type = "text";
+      inp.className = "thread-rename-input";
+      inp.value = t.title || "";
+      inp.maxLength = 80;
+      let done = false;
+      const finish = (commit) => {
+        if (done) return;
+        done = true;
+        const val = inp.value.trim();
+        if (commit && val) {
+          t.title = val.slice(0, 80);
+          saveThreads();
+        }
         renderAll();
-      }
-    });
+      };
+      inp.addEventListener("click", (e2) => e2.stopPropagation());
+      inp.addEventListener("keydown", (e2) => {
+        if (e2.key === "Enter") { e2.preventDefault(); finish(true); }
+        else if (e2.key === "Escape") { e2.preventDefault(); finish(false); }
+      });
+      inp.addEventListener("blur", () => finish(true));
+      title.replaceWith(inp);
+      inp.focus();
+      inp.select();
+    };
+    title.addEventListener("dblclick", startInlineRename);
+
+    const actions = document.createElement("span");
+    actions.className = "thread-actions";
+    const editBtn = document.createElement("button");
+    editBtn.className = "thread-edit";
+    editBtn.type = "button";
+    editBtn.title = "Rename session";
+    editBtn.setAttribute("aria-label", "Rename session");
+    editBtn.innerHTML = `<svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4 12.5-12.5z"/></svg>`;
+    editBtn.addEventListener("click", startInlineRename);
+
     const del = document.createElement("button");
     del.className = "thread-del";
     del.type = "button";
     del.title = "Delete chat";
+    del.setAttribute("aria-label", "Delete chat");
     del.textContent = "×";
     del.addEventListener("click", (e) => { e.stopPropagation(); deleteThread(t.id); });
+    actions.append(editBtn, del);
     row.addEventListener("click", () => selectThread(t.id));
-    row.append(title, del);
+    row.append(title, actions);
     list.append(row);
   }
 }
@@ -2582,7 +2762,9 @@ function updateModelBranding() {
   }
   const inp = $("input");
   if (inp) {
-    inp.placeholder = `Message ${shortName}… (Enter to send, Shift+Enter for new line)`;
+    inp.placeholder = mode === "code"
+      ? "Describe what to build, debug, or refactor…"
+      : `Message ${shortName}…`;
   }
   const sub = $("welcomeSub");
   if (sub && spec) {
@@ -2598,14 +2780,14 @@ function setConn(state, msg, showKey = false) {
   const shortName = spec ? spec.short : (modelId || "Connected");
   $("statusText").textContent = state === "ready" ? shortName : msg;
   $("modelChip").textContent = state === "ready"
-    ? (shortName + (modelContext ? ` · ${Math.round(modelContext / 1024)}k` : ""))
-    : (hubState.switching ? "Switching…" : "Offline");
+    ? (shortName + (modelContext ? ` · ${Math.round(modelContext / 1024)}k ctx` : ""))
+    : (hubState.switching ? "Switching…" : (state === "checking" ? "Connecting…" : "Offline"));
   const isSwitching = Boolean(hubState.switching);
   $("switchBanner").hidden = !isSwitching;
   if (isSwitching) {
     $("switchMessage").textContent = hubState.phase || "Loading model onto RTX 4050…";
   }
-  $("gate").hidden = state === "ready" || isSwitching;
+  $("gate").hidden = state !== "offline" || isSwitching;
   $("gateMessage").textContent = msg;
   $("keyInput").hidden = !showKey;
   $("reconnectBtn").textContent = showKey ? "Connect" : "Reconnect";
@@ -2673,27 +2855,31 @@ function renderModelPopover() {
   }
 }
 
-function closeModelPopover() {
-  const pop = $("modelPopover");
-  const btn = $("modelPickerBtn");
-  if (pop) pop.hidden = true;
-  if (btn) btn.setAttribute("aria-expanded", "false");
+function closeAllPopovers() {
+  for (const [popId, btnId] of [
+    ["modelPopover", "modelPickerBtn"],
+    ["effortPopover", "effortPickerBtn"],
+    ["webPopover", "webToggle"],
+  ]) {
+    const pop = $(popId);
+    const btn = $(btnId);
+    if (pop) pop.hidden = true;
+    if (btn) btn.setAttribute("aria-expanded", "false");
+  }
 }
 
-function openModelPopover(anchorEl) {
-  const pop = $("modelPopover");
-  if (!pop || !hubState.models.length) return;
-  if (!pop.hidden) {
-    closeModelPopover();
-    return;
-  }
-  renderModelPopover();
-  pop.hidden = false;
-  if ($("modelPickerBtn")) $("modelPickerBtn").setAttribute("aria-expanded", "true");
+function closeModelPopover() {
+  closeAllPopovers();
+}
+
+function placePopover(pop, anchorEl) {
   const rect = anchorEl.getBoundingClientRect();
-  const popW = pop.offsetWidth || 350;
-  const popH = pop.offsetHeight || 260;
+  const popW = pop.offsetWidth || 320;
+  const popH = pop.offsetHeight || 240;
   let left = rect.left;
+  if (anchorEl === $("modelPickerBtn") || anchorEl === $("modelChip")) {
+    left = rect.right - popW;
+  }
   if (left + popW > window.innerWidth - 12) left = window.innerWidth - popW - 12;
   if (left < 12) left = 12;
   let top = rect.top - popH - 8;
@@ -2701,6 +2887,18 @@ function openModelPopover(anchorEl) {
   if (top + popH > window.innerHeight - 12) top = Math.max(12, window.innerHeight - popH - 12);
   pop.style.left = left + "px";
   pop.style.top = top + "px";
+}
+
+function openModelPopover(anchorEl) {
+  const pop = $("modelPopover");
+  if (!pop || !hubState.models.length) return;
+  const wasOpen = !pop.hidden;
+  closeAllPopovers();
+  if (wasOpen) return;
+  renderModelPopover();
+  pop.hidden = false;
+  if ($("modelPickerBtn")) $("modelPickerBtn").setAttribute("aria-expanded", "true");
+  placePopover(pop, anchorEl);
 }
 
 function scheduleHubPoll() {
@@ -2833,13 +3031,23 @@ $("modelChip")?.addEventListener("click", (e) => {
   if (hubState.models.length) openModelPopover($("modelChip"));
 });
 document.addEventListener("click", (e) => {
-  const pop = $("modelPopover");
-  if (pop && !pop.hidden && !pop.contains(e.target) && e.target !== $("modelPickerBtn") && e.target !== $("modelChip")) {
-    closeModelPopover();
-  }
+  const popIds = ["modelPopover", "effortPopover", "webPopover"];
+  const btnIds = ["modelPickerBtn", "modelChip", "effortPickerBtn", "webToggle"];
+  const inside = popIds.some((id) => $(id) && $(id).contains(e.target)) ||
+    btnIds.some((id) => $(id) && $(id).contains(e.target));
+  if (!inside) closeAllPopovers();
 });
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") closeModelPopover();
+  if (e.key === "Escape") closeAllPopovers();
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+    e.preventDefault();
+    toggleSidebar(true);
+    $("sessionSearch")?.focus();
+  }
+  if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "o") {
+    e.preventDefault();
+    createThread(true);
+  }
 });
 
 setInterval(refreshThermals, 5000);
@@ -2872,21 +3080,136 @@ function usageSummary(r) {
   return parts.join(" · ");
 }
 
-// Web Search mode: "auto" (smart), "on" (always), "off" (never)
+// Extended Thinking Picker (Claude Desktop Popover)
+const EFFORT_OPTIONS = [
+  { id: "", label: "Auto", short: "Thinking: Auto", sub: "Adapts reasoning depth to your prompt" },
+  { id: "none", label: "Off", short: "Thinking: Off", sub: "Instant direct answers, no thinking trace" },
+  { id: "low", label: "Low", short: "Thinking: Low", sub: "Brief, fast reasoning pass" },
+  { id: "medium", label: "Medium", short: "Thinking: Medium", sub: "Balanced multi-step analysis" },
+  { id: "high", label: "High", short: "Thinking: High", sub: "Deep reasoning for hard math & code" },
+];
+let effortMode = localStorage.getItem("lamq-effort") ?? "";
+if (!EFFORT_OPTIONS.some((o) => o.id === effortMode)) effortMode = "";
+
+function syncEffortButton() {
+  const cur = EFFORT_OPTIONS.find((o) => o.id === effortMode) || EFFORT_OPTIONS[0];
+  const btn = $("effortPickerBtn");
+  const lbl = $("effortPickerLabel");
+  if (lbl) lbl.textContent = cur.short;
+  if (btn) btn.classList.toggle("is-active", effortMode !== "none");
+}
+
+function renderEffortPopover() {
+  const list = $("effortPopoverList");
+  if (!list) return;
+  list.innerHTML = "";
+  for (const opt of EFFORT_OPTIONS) {
+    const activeOpt = opt.id === effortMode;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "model-option" + (activeOpt ? " active" : "");
+    btn.setAttribute("role", "option");
+    btn.setAttribute("aria-selected", String(activeOpt));
+    const main = document.createElement("div");
+    main.className = "model-option-main";
+    const title = document.createElement("div");
+    title.className = "model-option-title";
+    title.textContent = opt.label;
+    const sub = document.createElement("div");
+    sub.className = "model-option-sub";
+    sub.textContent = opt.sub;
+    main.append(title, sub);
+    const check = document.createElement("div");
+    check.className = "model-option-check";
+    check.textContent = activeOpt ? "✓" : "";
+    btn.append(main, check);
+    btn.addEventListener("click", () => {
+      effortMode = opt.id;
+      localStorage.setItem("lamq-effort", effortMode);
+      syncEffortButton();
+      closeAllPopovers();
+    });
+    list.appendChild(btn);
+  }
+}
+
+$("effortPickerBtn")?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  const pop = $("effortPopover");
+  if (!pop) return;
+  const wasOpen = !pop.hidden;
+  closeAllPopovers();
+  if (wasOpen) return;
+  renderEffortPopover();
+  pop.hidden = false;
+  $("effortPickerBtn").setAttribute("aria-expanded", "true");
+  placePopover(pop, $("effortPickerBtn"));
+});
+syncEffortButton();
+
+// Web Search mode Popover: "auto" (smart), "on" (always), "off" (never)
+const WEB_OPTIONS = [
+  { id: "auto", label: "Auto", short: "Web: Auto", sub: "Searches automatically when live info helps" },
+  { id: "on", label: "Always on", short: "Web: On", sub: "Searches the web on every message" },
+  { id: "off", label: "Off", short: "Web: Off", sub: "100% private offline local inference" },
+];
 let webSearchMode = localStorage.getItem("lamq-web-mode") || "auto";
-if (!["auto", "on", "off"].includes(webSearchMode)) webSearchMode = "auto";
+if (!WEB_OPTIONS.some((o) => o.id === webSearchMode)) webSearchMode = "auto";
 
 function syncWebToggle() {
-  const labels = { auto: "Web: Auto", on: "Web: On", off: "Web: Off" };
-  $("webToggle").setAttribute("aria-pressed", String(webSearchMode !== "off"));
-  $("webToggleLabel").textContent = labels[webSearchMode];
+  const cur = WEB_OPTIONS.find((o) => o.id === webSearchMode) || WEB_OPTIONS[0];
+  const btn = $("webToggle");
+  btn.setAttribute("aria-pressed", String(webSearchMode !== "off"));
+  btn.classList.toggle("is-active", webSearchMode !== "off");
+  $("webToggleLabel").textContent = cur.short;
 }
+
+function renderWebPopover() {
+  const list = $("webPopoverList");
+  if (!list) return;
+  list.innerHTML = "";
+  for (const opt of WEB_OPTIONS) {
+    const activeOpt = opt.id === webSearchMode;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "model-option" + (activeOpt ? " active" : "");
+    btn.setAttribute("role", "option");
+    btn.setAttribute("aria-selected", String(activeOpt));
+    const main = document.createElement("div");
+    main.className = "model-option-main";
+    const title = document.createElement("div");
+    title.className = "model-option-title";
+    title.textContent = opt.label;
+    const sub = document.createElement("div");
+    sub.className = "model-option-sub";
+    sub.textContent = opt.sub;
+    main.append(title, sub);
+    const check = document.createElement("div");
+    check.className = "model-option-check";
+    check.textContent = activeOpt ? "✓" : "";
+    btn.append(main, check);
+    btn.addEventListener("click", () => {
+      webSearchMode = opt.id;
+      localStorage.setItem("lamq-web-mode", webSearchMode);
+      syncWebToggle();
+      closeAllPopovers();
+    });
+    list.appendChild(btn);
+  }
+}
+
 syncWebToggle();
-$("webToggle").addEventListener("click", () => {
-  const order = ["auto", "on", "off"];
-  webSearchMode = order[(order.indexOf(webSearchMode) + 1) % order.length];
-  localStorage.setItem("lamq-web-mode", webSearchMode);
-  syncWebToggle();
+$("webToggle").addEventListener("click", (e) => {
+  e.stopPropagation();
+  const pop = $("webPopover");
+  if (!pop) return;
+  const wasOpen = !pop.hidden;
+  closeAllPopovers();
+  if (wasOpen) return;
+  renderWebPopover();
+  pop.hidden = false;
+  $("webToggle").setAttribute("aria-expanded", "true");
+  placePopover(pop, $("webToggle"));
 });
 
 function shouldSearchWeb(prompt) {
@@ -3025,7 +3348,15 @@ async function sendPrompt(text) {
     stream: true,
     stream_options: { include_usage: true },
   };
-  if ($("effort").value) req.reasoning_effort = $("effort").value;
+  if (effortMode) {
+    const isDeepSeek = String(hubState.active || modelId || "").toLowerCase().includes("deepseek");
+    if (isDeepSeek) {
+      const dsMap = { none: 0, low: 25, medium: 60, high: 100 };
+      if (effortMode in dsMap) req.reasoning_effort = dsMap[effortMode];
+    } else {
+      req.reasoning_effort = effortMode;
+    }
+  }
 
   let reader;
   try {
