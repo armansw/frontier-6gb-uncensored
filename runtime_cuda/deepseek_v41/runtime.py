@@ -908,7 +908,28 @@ class CUDARuntime(shared.BundleRuntime, arch.DeepSeekV41Model):
             < self.config.max_seq_len
         )
         if spec:
-            logits, hidden = self(ids, return_hidden=True, **visual)
+            if (
+                self._spine_offloader is not None
+                and not visual
+                and len(ids) > 64
+            ):
+                chunk = 64
+                hiddens = []
+                ids_2d = self.ops.host_ids(ids)
+                if ids_2d.ndim == 1:
+                    ids_2d = ids_2d[None]
+                logits = None
+                for pos in range(0, ids_2d.shape[1], chunk):
+                    logits, h_chunk = self(
+                        ids_2d[:, pos : pos + chunk], pos, return_hidden=True
+                    )
+                    self.sync(logits)
+                    if h_chunk is not None:
+                        hiddens.append(h_chunk.cpu())
+                    del h_chunk
+                hidden = torch.cat(hiddens, dim=1) if hiddens else None
+            else:
+                logits, hidden = self(ids, return_hidden=True, **visual)
         else:
             logits, hidden = self.prefill(ids, **visual), None
         yield from self._generate_prefilled(

@@ -117,7 +117,7 @@ def _model_specs() -> list[dict]:
                 else "Frontier 749B MoE + Engram · stock 0.5+2b"
             ),
             "badge": "Lossless",
-            "vram": "5.1 GB" if ds_has_dspark else "4.8 GB",
+            "vram": "4.5 GB" if ds_has_dspark else "4.8 GB",
             "ready": ds_ready,
             "abliterated": bool((ds_dir / "abliteration.safetensors").is_file()),
             "cmd": [
@@ -136,7 +136,7 @@ def _model_specs() -> list[dict]:
                         "rtr2",
                         "--no-offload-head",
                         "--spine-gpu-layers",
-                        "26",
+                        "20",
                     ]
                     if ds_has_dspark
                     else []
@@ -161,7 +161,7 @@ def _model_specs() -> list[dict]:
                 else "Fast 749B MoE + Engram · fast 2b router"
             ),
             "badge": "Turbo",
-            "vram": "5.1 GB" if ds_has_dspark else "4.8 GB",
+            "vram": "4.5 GB" if ds_has_dspark else "4.8 GB",
             "ready": ds_ready,
             "abliterated": bool((ds_dir / "abliteration.safetensors").is_file()),
             "cmd": [
@@ -180,7 +180,7 @@ def _model_specs() -> list[dict]:
                         "rtr2",
                         "--no-offload-head",
                         "--spine-gpu-layers",
-                        "26",
+                        "20",
                     ]
                     if ds_has_dspark
                     else []
