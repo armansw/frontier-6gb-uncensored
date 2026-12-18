@@ -1,6 +1,7 @@
 """Host-side row decoding and pinned expert storage for CUDA."""
 
 import os
+from concurrent.futures import as_completed
 from time import perf_counter
 
 import numpy as np
@@ -166,6 +167,8 @@ class UnifiedExpertLRU(base.UnifiedExpertLRU):
         return data, size
 
     def _buffer(self, raw):
+        if isinstance(raw, bytearray):
+            return torch.frombuffer(raw, dtype=torch.uint8)
         return torch.frombuffer(bytearray(raw), dtype=torch.uint8)
 
     def _upload_fast(self, layer_id, buf):
@@ -232,26 +235,37 @@ class UnifiedExpertLRU(base.UnifiedExpertLRU):
         if len(cold_pos):
             cold_experts = [int(active[j]) for j in cold_pos]
             if len(cold_experts) > 1 and self._io_pool is not None:
-                fetched = list(
-                    self._io_pool.map(
-                        lambda e: self._read_cold_host(layer_id, e), cold_experts
-                    )
-                )
+                # Pipeline NVMe reads with async pinned GPU DMA uploads as each expert lands.
+                fut_map = {
+                    self._io_pool.submit(self._read_cold_host, layer_id, e): (j, e)
+                    for j, e in zip(cold_pos, cold_experts)
+                }
+                for fut in as_completed(fut_map):
+                    j, e = fut_map[fut]
+                    buf, from_ssd, from_host = fut.result()
+                    if from_ssd:
+                        self.ssd_bytes += size
+                    if from_host:
+                        self.host_hits += 1
+                    self.cold_bytes += size
+                    self.misses += 1
+                    uploaded = self._upload_fast(layer_id, buf)
+                    self._insert_uploaded(int(ix[j]), size, uploaded, protected=ix)
+                    records[j] = uploaded
+                    pointers[e] = uploaded.data_ptr()
             else:
-                fetched = [self._read_cold_host(layer_id, e) for e in cold_experts]
-            for j, e, (buf, from_ssd, from_host) in zip(
-                cold_pos, cold_experts, fetched
-            ):
-                if from_ssd:
-                    self.ssd_bytes += size
-                if from_host:
-                    self.host_hits += 1
-                self.cold_bytes += size
-                self.misses += 1
-                uploaded = self._upload_fast(layer_id, buf)
-                self._insert_uploaded(int(ix[j]), size, uploaded, protected=ix)
-                records[j] = uploaded
-                pointers[e] = uploaded.data_ptr()
+                for j, e in zip(cold_pos, cold_experts):
+                    buf, from_ssd, from_host = self._read_cold_host(layer_id, e)
+                    if from_ssd:
+                        self.ssd_bytes += size
+                    if from_host:
+                        self.host_hits += 1
+                    self.cold_bytes += size
+                    self.misses += 1
+                    uploaded = self._upload_fast(layer_id, buf)
+                    self._insert_uploaded(int(ix[j]), size, uploaded, protected=ix)
+                    records[j] = uploaded
+                    pointers[e] = uploaded.data_ptr()
         return torch.from_numpy(pointers).to(wanted.device), tuple(records)
 
     def close(self):

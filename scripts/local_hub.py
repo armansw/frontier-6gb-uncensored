@@ -134,7 +134,7 @@ def _model_specs() -> list[dict]:
                 "--router-mode",
                 "fast",
                 "--cpu-cache-mb",
-                "16384",
+                "12288" if ds_has_dspark else "16384",
                 "--abliterate",
                 "--port",
                 str(BACKEND_PORT),

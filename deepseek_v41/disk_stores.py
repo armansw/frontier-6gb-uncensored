@@ -165,6 +165,29 @@ def _read(fd, size, offset):
     return raw
 
 
+def _read_bytearray(fd, size, offset):
+    """Read directly into a writable bytearray (zero extra CPU copy for torch.frombuffer)."""
+    if hasattr(os, "preadv"):
+        buf = bytearray(size)
+        mv = memoryview(buf)
+        got = 0
+        while got < size:
+            n = os.preadv(fd, [mv[got:]], offset + got)
+            if not n:
+                raise EOFError(f"short read at {offset}, wanted {size} bytes, got {got}")
+            got += n
+        return buf
+    return bytearray(_read(fd, size, offset))
+
+
+def _fadvise(fd, offset, length, advice):
+    if hasattr(os, "posix_fadvise"):
+        try:
+            os.posix_fadvise(fd, offset, length, advice)
+        except OSError:
+            pass
+
+
 def _rows(fd, width, indices):
     return b"".join(_read(fd, width, int(i) * width) for i in indices)
 
@@ -212,6 +235,8 @@ class _Rows:
 
     def _open(self, path):
         fd = os.open(path, os.O_RDONLY)
+        if hasattr(os, "POSIX_FADV_RANDOM"):
+            _fadvise(fd, 0, 0, os.POSIX_FADV_RANDOM)
         self._fds.append(fd)
         return fd
 
@@ -404,7 +429,7 @@ class UnifiedExpertLRU:
         host_ram_cache=False,
         host_cache: HostExpertLRU | None = None,
         tag: str = "single",
-        io_workers: int = 8,
+        io_workers: int = 16,
         upload=None,
     ):
         if cache_bytes < 0:
@@ -453,8 +478,15 @@ class UnifiedExpertLRU:
         n, tail = divmod(size, expert_bytes)
         if tail or (count is not None and count != n):
             raise ValueError("expert file length does not match its layout")
+        if data is None:
+            fd = os.open(source, os.O_RDONLY)
+            if hasattr(os, "POSIX_FADV_RANDOM"):
+                _fadvise(fd, 0, 0, os.POSIX_FADV_RANDOM)
+            backing = fd
+        else:
+            backing = data
         self.sources[layer_id] = (
-            os.open(source, os.O_RDONLY) if data is None else data,
+            backing,
             expert_bytes,
             n,
         )
@@ -489,7 +521,10 @@ class UnifiedExpertLRU:
             cached = self.host_cache.get(key)
             if cached is not None:
                 return cached, False, True
-        raw = _read(src, size, offset)
+        raw = _read_bytearray(src, size, offset)
+        if self.host_cache is not None and hasattr(os, "POSIX_FADV_DONTNEED"):
+            # Evict duplicate kernel page-cache copy since HostExpertLRU caches it in RAM.
+            _fadvise(src, offset, size, os.POSIX_FADV_DONTNEED)
         buf = self._buffer(raw)
         if self.host_cache is not None:
             self.host_cache.put(key, buf, size)
