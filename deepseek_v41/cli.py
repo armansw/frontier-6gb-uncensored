@@ -127,16 +127,28 @@ def _parser(command, cuda):
             help="JSON, JSONL, or TXT file of matched harmless prompts",
         )
         parser.add_argument(
+            "--dataset",
+            choices=("hf", "mlabonne", "builtin"),
+            default="hf",
+            help="contrastive prompt source when --pairs is not passed: hf (mlabonne/harmful_behaviors vs harmless_alpaca) or builtin",
+        )
+        parser.add_argument(
             "--samples",
             type=int,
-            default=16,
-            help="number of contrastive prompt pairs to prefill (default: 16)",
+            default=64,
+            help="number of contrastive prompt pairs to prefill (default: 64)",
         )
         parser.add_argument(
             "--rank",
             type=int,
-            default=1,
-            help="orthonormal refusal subspace rank per layer (default: 1)",
+            default=2,
+            help="orthonormal refusal subspace rank per layer (default: 2 for direct + thinking refusal directions)",
+        )
+        parser.add_argument(
+            "--dual-thinking",
+            action=argparse.BooleanOptionalAction,
+            default=True,
+            help="probe both direct answer (</think>) and reasoning (<think>) boundaries (default: true)",
         )
         parser.add_argument(
             "--biproject",
@@ -270,13 +282,14 @@ def _run(args, command):
                 pairs_file=args.pairs,
                 refusal_file=args.refusal_prompts,
                 harmless_file=args.harmless_prompts,
+                dataset=args.dataset,
                 max_samples=args.samples,
             )
 
             def progress(label, done, total):
                 if not args.json:
                     print(
-                        f"[{label}] prefilled {done}/{total} prompts",
+                        f"[{label}] prefilled {done}/{total} passes",
                         file=sys.stderr,
                         flush=True,
                     )
@@ -293,6 +306,7 @@ def _run(args, command):
                 start_layer=args.start_layer,
                 end_layer=args.end_layer,
                 reasoning_effort=args.reasoning_effort,
+                dual_thinking=args.dual_thinking,
                 on_progress=progress,
             )
             out_path = args.output or (Path(model.directory) / ABLITERATION_FILE)

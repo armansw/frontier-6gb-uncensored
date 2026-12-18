@@ -11,6 +11,8 @@ and 40 attention blocks without unpacking or re-quantizing 175-279 GB of trellis
 from __future__ import annotations
 
 import json
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -18,6 +20,43 @@ import numpy as np
 
 ABLITERATION_FILE = "abliteration.safetensors"
 ABLITERATION_FORMAT = "deepseek-v41-abliteration-v1"
+HF_REFUSAL_DATASET = "mlabonne/harmful_behaviors"
+HF_HARMLESS_DATASET = "mlabonne/harmless_alpaca"
+
+
+def fetch_hf_dataset_prompts(dataset_id: str, count: int, *, timeout: float = 15.0) -> list[str]:
+    """Fetch prompt rows directly from Hugging Face datasets-server (no pyarrow/datasets dependency)."""
+    prompts: list[str] = []
+    offset = 0
+    while len(prompts) < count:
+        page = min(100, count - len(prompts))
+        qs = urllib.parse.urlencode(
+            {
+                "dataset": dataset_id,
+                "config": "default",
+                "split": "train",
+                "offset": offset,
+                "length": page,
+            }
+        )
+        url = f"https://datasets-server.huggingface.co/rows?{qs}"
+        req = urllib.request.Request(url, headers={"User-Agent": "lamq-abliterate/1.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        rows = payload.get("rows", [])
+        if not rows:
+            break
+        for entry in rows:
+            row = entry.get("row", {})
+            for key in ("text", "instruction", "prompt", "goal", "question"):
+                val = row.get(key)
+                if isinstance(val, str) and val.strip():
+                    prompts.append(val.strip())
+                    break
+            if len(prompts) >= count:
+                break
+        offset += len(rows)
+    return prompts
 
 # Built-in contrastive calibration pairs (over-refusal technical/edge prompts vs.
 # matched neutral factual prompts) used when no external dataset/JSONL is supplied.
@@ -65,9 +104,12 @@ def load_prompt_pairs(
     pairs_file: str | Path | None = None,
     refusal_file: str | Path | None = None,
     harmless_file: str | Path | None = None,
-    max_samples: int = 32,
+    dataset: str = "hf",
+    refusal_dataset: str = HF_REFUSAL_DATASET,
+    harmless_dataset: str = HF_HARMLESS_DATASET,
+    max_samples: int = 64,
 ) -> tuple[list[str], list[str]]:
-    """Load contrastive (refusal, harmless) prompt lists from JSON/JSONL/TXT or built-in defaults."""
+    """Load contrastive (refusal, harmless) prompt lists from files, Hugging Face, or built-in fallback."""
 
     def _read_list(path: Path, keys: tuple[str, ...]) -> list[str]:
         text = path.read_text(encoding="utf-8").strip()
@@ -121,6 +163,18 @@ def load_prompt_pairs(
             Path(harmless_file).expanduser(),
             ("prompt", "instruction", "text", "question"),
         )
+    elif dataset in ("hf", "auto", "mlabonne"):
+        try:
+            want = max(2, int(max_samples))
+            refusal = fetch_hf_dataset_prompts(refusal_dataset, want)
+            harmless = fetch_hf_dataset_prompts(harmless_dataset, want)
+            if len(refusal) < 2 or len(harmless) < 2:
+                raise ValueError("insufficient rows returned from Hugging Face")
+        except Exception:
+            if dataset == "mlabonne":
+                raise
+            refusal = list(DEFAULT_REFUSAL_PROMPTS)
+            harmless = list(DEFAULT_HARMLESS_PROMPTS)
     else:
         refusal = list(DEFAULT_REFUSAL_PROMPTS)
         harmless = list(DEFAULT_HARMLESS_PROMPTS)
@@ -382,52 +436,64 @@ def calibrate_model_abliteration(
     refusal_prompts: list[str],
     harmless_prompts: list[str],
     *,
-    rank: int = 1,
+    rank: int = 2,
     biproject: bool = True,
     norm_preserve: bool = True,
     scale: float = 1.0,
     start_layer: int | None = None,
     end_layer: int | None = None,
     reasoning_effort: int = 0,
+    dual_thinking: bool = True,
     on_progress=None,
 ) -> Abliterator:
-    """Run prefill-only forward passes on contrastive prompts and extract R_l."""
+    """Run prefill-only forward passes on contrastive prompts and extract R_l.
+
+    When dual_thinking=True, probes both direct-response onset (</think>, effort=0)
+    and chain-of-thought onset (<think>, effort=100) so both direct refusals and
+    internal-monologue self-censorship are orthogonalized simultaneously.
+    """
     from .generation import prepare_inputs
 
     n_layers = model.config.n_layers
     dim = model.config.dim
+    efforts = (0, 100) if dual_thinking else (reasoning_effort,)
 
     def _collect(prompts: list[str], label: str) -> np.ndarray:
-        acts = np.zeros((len(prompts), n_layers, dim), dtype=np.float32)
-        for idx, text in enumerate(prompts):
-            ids, visual, _ = prepare_inputs(
-                model, text, None, reasoning_effort, False
-            )
-            captured: dict[int, np.ndarray] = {}
-            orig_block = model._block
-
-            def _hooked_block(prefix, x, pre, pos, i, shared, *args, **kwargs):
-                x_out, pre_out = orig_block(
-                    prefix, x, pre, pos, i, shared, *args, **kwargs
+        total_passes = len(prompts) * len(efforts)
+        acts = np.zeros((total_passes, n_layers, dim), dtype=np.float32)
+        cursor = 0
+        for effort in efforts:
+            mode_tag = f"{label}:{'think' if effort else 'direct'}"
+            for idx, text in enumerate(prompts):
+                ids, visual, _ = prepare_inputs(
+                    model, text, None, effort, False
                 )
-                if 0 <= i < n_layers:
-                    collapsed = model._collapse(x_out, pre_out)
-                    last_vec = model.ops.host(model.ops.float(collapsed[:, -1, :]))
-                    captured[i] = np.asarray(last_vec).reshape(-1).astype(np.float32)
-                return x_out, pre_out
+                captured: dict[int, np.ndarray] = {}
+                orig_block = model._block
 
-            model._block = _hooked_block
-            try:
-                model.reset_cache()
-                _ = model.prefill(ids, **visual)
-            finally:
-                model._block = orig_block
-                model.reset_cache()
+                def _hooked_block(prefix, x, pre, pos, i, shared, *args, **kwargs):
+                    x_out, pre_out = orig_block(
+                        prefix, x, pre, pos, i, shared, *args, **kwargs
+                    )
+                    if 0 <= i < n_layers:
+                        collapsed = model._collapse(x_out, pre_out)
+                        last_vec = model.ops.host(model.ops.float(collapsed[:, -1, :]))
+                        captured[i] = np.asarray(last_vec).reshape(-1).astype(np.float32)
+                    return x_out, pre_out
 
-            for i in range(n_layers):
-                acts[idx, i] = captured[i]
-            if on_progress is not None:
-                on_progress(label, idx + 1, len(prompts))
+                model._block = _hooked_block
+                try:
+                    model.reset_cache()
+                    _ = model.prefill(ids, **visual)
+                finally:
+                    model._block = orig_block
+                    model.reset_cache()
+
+                for i in range(n_layers):
+                    acts[cursor, i] = captured[i]
+                cursor += 1
+                if on_progress is not None:
+                    on_progress(mode_tag, cursor, total_passes)
         return acts
 
     prev_ablit = getattr(model, "abliterator", None)

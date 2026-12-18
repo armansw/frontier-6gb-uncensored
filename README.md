@@ -105,15 +105,15 @@ PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
 
 ## Exact Orthogonalized Abliteration (`lamq abliterate` & `--abliterate`)
 
-Calibrate a bi-orthogonalized, norm-preserving refusal subspace cartridge (`abliteration.safetensors`, `~0.8–1.6 MB`) directly on your 6 GB GPU using fast **prefill-only** forward passes (no token generation needed), either using the built-in contrastive prompt pairs or your own JSON/JSONL files:
+Calibrate a bi-orthogonalized, norm-preserving refusal subspace cartridge (`abliteration.safetensors`, `~0.8–1.6 MB`) directly on your 6 GB GPU using fast **prefill-only** forward passes (no token generation needed). By default (`--dataset hf`), `lamq abliterate` fetches 64 contrastive pairs from [`mlabonne/harmful_behaviors`](https://huggingface.co/datasets/mlabonne/harmful_behaviors) and [`mlabonne/harmless_alpaca`](https://huggingface.co/datasets/mlabonne/harmless_alpaca) and probes **both** direct-answer (`</think>`) and chain-of-thought (`<think>`) boundaries (`--rank 2 --dual-thinking`) so neither direct responses nor reasoning traces self-censor:
 
 ```bash
-# 1. Calibrate abliteration.safetensors locally on a 6 GB GPU (uses built-in contrastive pairs by default,
+# 1. Calibrate abliteration.safetensors locally on a 6 GB GPU (auto-fetches mlabonne contrastive sets,
 #    or pass --pairs my_pairs.json / --refusal-prompts refusal.jsonl --harmless-prompts harmless.jsonl)
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   lamq abliterate ./models/deepseek-v41-6gb \
     --device cuda --preset 4.8gb --engram fp4 --router-mode fast \
-    --samples 16 --rank 1 --biproject --norm-preserve
+    --dataset hf --samples 64 --rank 2 --dual-thinking --biproject --norm-preserve
 
 # 2. Run or serve with orthogonalized abliteration enabled (--abliterate auto-loads <model>/abliteration.safetensors)
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
