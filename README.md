@@ -89,7 +89,15 @@ PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
     --abliterate --abliterate-scale 1.15 --port 8080
 ```
 
-> **Pre-calibrated Uncensored Cartridges Included (`cartridges/`):** This repository bundles ready-to-use, norm-preserving positive-only signed abliteration cartridges for **DeepSeek-V4.1** (`1.6 MB`), **Qwen4-35B-A3B** (`641 KB`), and **Inkling-2-Mini** (`865 KB`). Pass `--abliterate --abliterate-scale 1.15` (or launch `python3 scripts/local_hub.py`) and all models run uncensored immediately — or recalibrate your own anytime with `lamq abliterate`.
+> **Pre-calibrated Uncensored Cartridges Included (`cartridges/` — `6.1 MB` total):** This repository bundles ready-to-use, **rank-4, norm-preserving positive-only signed abliteration cartridges** calibrated across all **3 refusal surfaces (`direct` + `think` + `mid_think`)** on `mlabonne/harmful_behaviors` vs `harmless_alpaca`:
+>
+> | Model | Cartridge File | Active Layers / Visits | Rank | Top Layer | Max Separation | Size |
+> |---|---|---:|---:|---:|---:|---:|
+> | **DeepSeek-V4.1 (749B)** | `cartridges/deepseek-v41-abliteration.safetensors` | `38 / 40` (`2–39`) | `4` | `24` | `0.338` | `3.2 MB` |
+> | **Qwen4-35B-A3B** | `cartridges/qwen4-35b-abliteration.safetensors` | `38 / 40` (`2–39`) | `4` | `13` | `0.306` | `1.3 MB` |
+> | **Inkling-2-Mini** | `cartridges/inkling-2-mini-abliteration.safetensors` | `46 / 48` (`2–47`) | `4` | `41` | `0.546` | `1.7 MB` |
+>
+> Pass `--abliterate --abliterate-scale 1.15` (or launch `python3 scripts/local_hub.py`) and all models run uncensored on **every thinking level (`Off`, `Low`, `Medium`, `High`, `Auto`)** immediately — zero calibration step required. Recalibrate your own anytime with `lamq abliterate`.
 >
 > **Pair with [Virelia](https://github.com/armansw/virelia):** Launch `python3 scripts/local_hub.py` on `:8080` and open **Virelia** for a full Claude-Desktop-style frameless deep-purple desktop app with Artifacts, Extended Thinking, Web Search, and autonomous local tools (`[WEB_SEARCH]`, `[READ_FILE]`, `[WRITE_FILE]`, `[BASH]`).
 
