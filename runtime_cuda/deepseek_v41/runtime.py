@@ -401,7 +401,10 @@ class BundleExpertBank(shared.BundleExpertBank):
                     self.decode_state.hit_count.add_(flags.sum())
         routed = (
             fast.triton_rtr_moe_decode
-            if self.decode_state is not None
+            if (
+                self.decode_state is not None
+                or (not torch.is_grad_enabled() and len(ids) <= 16)
+            )
             else fast.triton_rtr_moe_forward
         )
         return routed(x, base, res, ids, weights, res_flags, self.config.swiglu_limit)
@@ -502,13 +505,17 @@ class _DraftExperts:
         self.projections = tuple(projections)
         self.rotations = tuple(rotations)
         if self.host_offload:
-            max_slots = max(20, c.dspark_block_size * max(1, c.dspark_n_activated_experts) + 4)
+            max_slots = max(24, c.dspark_block_size * max(1, c.dspark_n_activated_experts) + 6)
             self.stage = torch.empty((max_slots, stride), dtype=torch.uint8, device=self.device)
             self.stage_addr = (
                 torch.arange(max_slots, device=self.device, dtype=torch.int64)
                 .mul_(stride)
                 .add_(self.stage.data_ptr())
             )
+            self._slot_key = [None] * max_slots
+            self._key_slot = {}
+            self._slot_clock = [0] * max_slots
+            self._tick = 0
             return
         for j, slab in self.slabs.items():
             addr = torch.arange(n, device=self.device, dtype=torch.int64)
@@ -532,12 +539,48 @@ class _DraftExperts:
                     .mul_(self.stride)
                     .add_(self.stage.data_ptr())
                 )
+                self._slot_key = [None] * k
+                self._key_slot = {}
+                self._slot_clock = [0] * k
             slab = self.slabs[j]
             pinned = slab.is_pinned()
-            for slot, e in enumerate(uniq.cpu().tolist()):
-                self.stage[slot].copy_(slab[e], non_blocking=pinned)
+            experts = uniq.cpu().tolist()
+            chosen_slots = []
+            protected = set()
+            # First lock in cache hits so we never evict a slot needed by this launch.
+            for e in experts:
+                slot = self._key_slot.get((j, e))
+                if slot is not None:
+                    self._tick += 1
+                    self._slot_clock[slot] = self._tick
+                    protected.add(slot)
+                chosen_slots.append(slot)
+            n_slots = self.stage.size(0)
+            for idx_e, e in enumerate(experts):
+                if chosen_slots[idx_e] is not None:
+                    continue
+                best_slot = None
+                best_age = None
+                for s in range(n_slots):
+                    if s in protected:
+                        continue
+                    age = self._slot_clock[s]
+                    if best_age is None or age < best_age:
+                        best_age = age
+                        best_slot = s
+                old = self._slot_key[best_slot]
+                if old is not None:
+                    self._key_slot.pop(old, None)
+                self.stage[best_slot].copy_(slab[e], non_blocking=pinned)
+                self._slot_key[best_slot] = (j, e)
+                self._key_slot[(j, e)] = best_slot
+                self._tick += 1
+                self._slot_clock[best_slot] = self._tick
+                protected.add(best_slot)
+                chosen_slots[idx_e] = best_slot
+            addr = self.stage_addr[torch.tensor(chosen_slots, device=self.device, dtype=torch.long)]
             bank = fast.PackedBank(
-                self.stage_addr[:k],
+                addr,
                 self.table,
                 self.bits,
                 self.projections,
@@ -918,7 +961,13 @@ class CUDARuntime(shared.BundleRuntime, arch.DeepSeekV41Model):
                 input_ids, main_hidden, start_pos, **kwargs
             )
         self._release_decode()
-        return super().forward_spec(input_ids, main_hidden, start_pos, **kwargs)
+        tok_ser = fast.serial_rows.set(strict_parity)
+        tok_fv = fast.fast_verify.set(not strict_parity)
+        try:
+            return super().forward_spec(input_ids, main_hidden, start_pos, **kwargs)
+        finally:
+            fast.fast_verify.reset(tok_fv)
+            fast.serial_rows.reset(tok_ser)
 
     def verify_block(self, ids, *, strict_parity=False):
         if (
@@ -934,7 +983,13 @@ class CUDARuntime(shared.BundleRuntime, arch.DeepSeekV41Model):
             return self._spec_engine(
                 self.position, ids.size(1) - 1, strict_parity
             ).verify_block(ids)
-        return super().verify_block(ids)
+        tok_ser = fast.serial_rows.set(strict_parity)
+        tok_fv = fast.fast_verify.set(not strict_parity)
+        try:
+            return super().verify_block(ids)
+        finally:
+            fast.fast_verify.reset(tok_fv)
+            fast.serial_rows.reset(tok_ser)
 
     def commit_verified(self, count):
         if getattr(self._decode_engine, "pending", False):
@@ -1077,10 +1132,14 @@ class CUDARuntime(shared.BundleRuntime, arch.DeepSeekV41Model):
                     parts.append(torch.nn.functional.linear(a, w_gpu))
                 y = torch.cat(parts, dim=-1)
                 return y.float() if fast_head else y.to(x.dtype)
+        is_small_decode = (
+            getattr(self.expert_bank, "decode_state", None) is not None
+            or (not torch.is_grad_enabled() and x.numel() // max(1, x.shape[-1]) <= 16)
+        )
         if not self.ops.triton or name not in self.dense:
             if (
                 self.ops.triton
-                and getattr(self.expert_bank, "decode_state", None) is not None
+                and is_small_decode
                 and x.dtype == torch.bfloat16
                 and name + ".scale" in self.weights
                 and not name.endswith(".wo_a")
@@ -1104,7 +1163,7 @@ class CUDARuntime(shared.BundleRuntime, arch.DeepSeekV41Model):
         packed = self._packed_dense_args(name, x)
         if packed is not None:
             return fast.triton_dense_packed_linear(
-                x, *packed, decode=self.expert_bank.decode_state is not None
+                x, *packed, decode=is_small_decode
             )
         # Keep QAD training and cached validation on the same BF16 rows.
         m, n = self.dense[name]["shape"]
@@ -1126,12 +1185,19 @@ class CUDARuntime(shared.BundleRuntime, arch.DeepSeekV41Model):
         c = self.config
         packed = self._packed_dense_args(name, x)
         if packed is not None:
+            is_small_decode = (
+                self.expert_bank.decode_state is not None
+                or (
+                    not torch.is_grad_enabled()
+                    and x.numel() // max(1, c.o_groups * x.shape[-1]) <= 16
+                )
+            )
             return fast.triton_dense_packed_grouped(
                 x,
                 *packed,
                 c.o_groups,
                 c.o_lora_rank,
-                decode=self.expert_bank.decode_state is not None,
+                decode=is_small_decode,
             )
         w = self._dense_unit(name, 0, c.o_groups * c.o_lora_rank)
         y = torch.einsum("blgd,grd->blgr", x, w.view(c.o_groups, c.o_lora_rank, -1))

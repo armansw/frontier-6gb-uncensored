@@ -109,15 +109,15 @@ def _model_specs() -> list[dict]:
         },
         {
             "id": "deepseek-v41",
-            "name": "DeepSeek-V4.1-Flash",
+            "name": "DeepSeek-V4.1-Flash (Lossless)",
             "short": "DeepSeek V4.1",
             "subtitle": (
-                "Frontier 749B MoE + Engram + DSpark (lossless speculative)"
+                "Full 749B stock 0.5+2b · Engram + DSpark k=3 (zero loss)"
                 if ds_has_dspark
-                else "Frontier 749B MoE + Engram · NVMe SSD streaming"
+                else "Frontier 749B MoE + Engram · stock 0.5+2b"
             ),
-            "badge": "749B",
-            "vram": "3.8 GB" if ds_has_dspark else "4.8 GB",
+            "badge": "Lossless",
+            "vram": "5.1 GB" if ds_has_dspark else "4.8 GB",
             "ready": ds_ready,
             "abliterated": bool((ds_dir / "abliteration.safetensors").is_file()),
             "cmd": [
@@ -130,7 +130,61 @@ def _model_specs() -> list[dict]:
                 "3.5gb" if ds_has_dspark else "4.8gb",
                 "--engram",
                 "fp4",
-                *(["--drafter", "rtr2"] if ds_has_dspark else []),
+                *(
+                    [
+                        "--drafter",
+                        "rtr2",
+                        "--no-offload-head",
+                        "--spine-gpu-layers",
+                        "26",
+                    ]
+                    if ds_has_dspark
+                    else []
+                ),
+                "--router-mode",
+                "stock",
+                "--cpu-cache-mb",
+                "12288" if ds_has_dspark else "16384",
+                "--abliterate",
+                "--port",
+                str(BACKEND_PORT),
+            ],
+            "env": {},
+        },
+        {
+            "id": "deepseek-v41-turbo",
+            "name": "DeepSeek-V4.1-Flash (Turbo)",
+            "short": "DeepSeek V4.1 Turbo",
+            "subtitle": (
+                "Fastest 749B · fast 2b router + DSpark k=3 + fused MoE"
+                if ds_has_dspark
+                else "Fast 749B MoE + Engram · fast 2b router"
+            ),
+            "badge": "Turbo",
+            "vram": "5.1 GB" if ds_has_dspark else "4.8 GB",
+            "ready": ds_ready,
+            "abliterated": bool((ds_dir / "abliteration.safetensors").is_file()),
+            "cmd": [
+                str(VENV_LAMQ),
+                "serve",
+                str(ds_dir),
+                "--device",
+                "cuda",
+                "--preset",
+                "3.5gb" if ds_has_dspark else "4.8gb",
+                "--engram",
+                "fp4",
+                *(
+                    [
+                        "--drafter",
+                        "rtr2",
+                        "--no-offload-head",
+                        "--spine-gpu-layers",
+                        "26",
+                    ]
+                    if ds_has_dspark
+                    else []
+                ),
                 "--router-mode",
                 "fast",
                 "--cpu-cache-mb",
