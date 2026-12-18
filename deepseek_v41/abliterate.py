@@ -436,8 +436,18 @@ def resolve_abliterator(
             )
         return None
     if abliterate is True or str(abliterate) == "auto":
+        local_candidate = root / manifest.get("abliteration", ABLITERATION_FILE)
+        if local_candidate.is_file():
+            return Abliterator.load(
+                local_candidate, scale=scale, norm_preserve=norm_preserve
+            )
+        bundled = Path(__file__).resolve().parent.parent / "cartridges" / "deepseek-v41-abliteration.safetensors"
+        if bundled.is_file():
+            return Abliterator.load(
+                bundled, scale=scale, norm_preserve=norm_preserve
+            )
         return Abliterator.load(
-            root / manifest.get("abliteration", ABLITERATION_FILE),
+            local_candidate,
             scale=scale,
             norm_preserve=norm_preserve,
         )

@@ -48,6 +48,17 @@ def _model_specs() -> list[dict]:
     ds_ready = (ds_dir / "manifest.json").is_file() and (
         ROOT / "models/DeepSeek-V4.1-Flash-1214-LookAtMyQuant-engram-fp4/layer_1_weight.bin"
     ).is_file()
+    cartridges = ROOT / "cartridges"
+
+    def _pick_cartridge(model_dir: Path | None, bundled_name: str) -> Path | None:
+        if model_dir and (model_dir / "abliteration.safetensors").is_file():
+            return model_dir / "abliteration.safetensors"
+        bundled = cartridges / bundled_name
+        return bundled if bundled.is_file() else None
+
+    inkling_ablit = _pick_cartridge(inkling_dir, "inkling-2-mini-abliteration.safetensors")
+    qwen4_ablit = _pick_cartridge(qwen4_dir, "qwen4-35b-abliteration.safetensors")
+    ds_ablit = _pick_cartridge(ds_dir, "deepseek-v41-abliteration.safetensors")
 
     return [
         {
@@ -58,7 +69,7 @@ def _model_specs() -> list[dict]:
             "badge": "Fast",
             "vram": "3.4 GB",
             "ready": bool(inkling_dir and (inkling_dir / "manifest.json").is_file()),
-            "abliterated": bool(inkling_dir and (inkling_dir / "abliteration.safetensors").is_file()),
+            "abliterated": bool(inkling_ablit),
             "cmd": [
                 str(VENV_LAMQ),
                 "serve",
@@ -79,7 +90,7 @@ def _model_specs() -> list[dict]:
                 str(BACKEND_PORT),
             ],
             "env": {
-                "LAMQ_ABLITERATE": "1",
+                "LAMQ_ABLITERATE": str(inkling_ablit) if inkling_ablit else "1",
                 "LAMQ_ABLITERATE_SCALE": "1.15",
             },
         },
@@ -91,7 +102,7 @@ def _model_specs() -> list[dict]:
             "badge": "Balanced",
             "vram": "3.6 GB",
             "ready": bool(qwen4_dir and (qwen4_dir / "manifest.json").is_file()),
-            "abliterated": bool(qwen4_dir and (qwen4_dir / "abliteration.safetensors").is_file()),
+            "abliterated": bool(qwen4_ablit),
             "cmd": [
                 str(VENV_LAMQ),
                 "serve",
@@ -111,7 +122,7 @@ def _model_specs() -> list[dict]:
             ],
             "env": {
                 "LAMQ_QWEN4_PINNED_EXPERT_MB": "6144",
-                "LAMQ_ABLITERATE": "1",
+                "LAMQ_ABLITERATE": str(qwen4_ablit) if qwen4_ablit else "1",
                 "LAMQ_ABLITERATE_SCALE": "1.15",
             },
         },
@@ -127,7 +138,7 @@ def _model_specs() -> list[dict]:
             "badge": "Lossless",
             "vram": "4.5 GB" if ds_has_dspark else "4.8 GB",
             "ready": ds_ready,
-            "abliterated": bool((ds_dir / "abliteration.safetensors").is_file()),
+            "abliterated": bool(ds_ablit),
             "cmd": [
                 str(VENV_LAMQ),
                 "serve",
@@ -173,7 +184,7 @@ def _model_specs() -> list[dict]:
             "badge": "Turbo",
             "vram": "4.6 GB" if ds_has_dspark else "4.8 GB",
             "ready": ds_ready,
-            "abliterated": bool((ds_dir / "abliteration.safetensors").is_file()),
+            "abliterated": bool(ds_ablit),
             "cmd": [
                 str(VENV_LAMQ),
                 "serve",

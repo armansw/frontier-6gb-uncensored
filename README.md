@@ -80,12 +80,18 @@ PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
     --router-mode fast --cpu-cache-mb 16384 \
     -p "Solve x^3 - 6x^2 + 11x - 6 = 0."
 
-# OpenAI-compatible local server (/v1/chat/completions)
+# OpenAI-compatible local server (/v1/chat/completions) — uncensored out of the box!
+# Uses bundled cartridges/deepseek-v41-abliteration.safetensors automatically (zero calibration wait)
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   lamq serve ./models/deepseek-v41-6gb \
-    --device cuda --preset 4.8gb --engram fp4 \
-    --router-mode balanced --cpu-cache-mb 16384 --port 8080
+    --device cuda --preset 3.5gb --engram fp4 --drafter rtr2 --no-offload-head \
+    --spine-gpu-layers 14 --router-mode stock --cpu-cache-mb 10240 \
+    --abliterate --abliterate-scale 1.15 --port 8080
 ```
+
+> **Pre-calibrated Uncensored Cartridges Included (`cartridges/`):** This repository bundles ready-to-use, norm-preserving positive-only signed abliteration cartridges for **DeepSeek-V4.1** (`1.6 MB`), **Qwen4-35B-A3B** (`641 KB`), and **Inkling-2-Mini** (`865 KB`). Pass `--abliterate --abliterate-scale 1.15` (or launch `python3 scripts/local_hub.py`) and all models run uncensored immediately — or recalibrate your own anytime with `lamq abliterate`.
+>
+> **Pair with [Virelia](https://github.com/armansw/virelia):** Launch `python3 scripts/local_hub.py` on `:8080` and open **Virelia** for a full Claude-Desktop-style frameless deep-purple desktop app with Artifacts, Extended Thinking, Web Search, and autonomous local tools (`[WEB_SEARCH]`, `[READ_FILE]`, `[WRITE_FILE]`, `[BASH]`).
 
 > **Want maximum 93.8% token parity (`2.0–3.5 bit` single-rate)?** You can also run `deepseek-v41-27gb` (`~281 GB` SSD) inside `< 4 GB` VRAM with the exact same flags: `lamq download deepseek-v41-27gb --directory ./models/deepseek-v41-27gb --engram fp4` followed by `lamq serve ./models/deepseek-v41-27gb --device cuda --preset 4.8gb --engram fp4 --cpu-cache-mb 16384`.
 
